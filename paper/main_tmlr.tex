@@ -1,0 +1,1250 @@
+\documentclass[10pt]{article}
+\usepackage[preprint]{tmlr}
+
+\usepackage{microtype}
+\usepackage{amsmath,amssymb,amsthm}
+\usepackage{booktabs}
+\usepackage{multirow}
+\usepackage{graphicx}
+\graphicspath{{../}}
+\usepackage{xcolor}
+\usepackage{enumitem}
+\usepackage{xurl}
+\usepackage[colorlinks=true,linkcolor=blue!60!black,citecolor=blue!60!black,urlcolor=blue!60!black]{hyperref}
+\usepackage{caption}
+\urlstyle{tt}
+\newcommand{\codepath}[1]{\nolinkurl{#1}}
+
+\captionsetup{font=small,labelfont=bf}
+\newtheorem{proposition}{Proposition}
+\newtheorem{remark}{Remark}
+
+\title{Distributions, Not Points:\\
+Modeling Multi-Trial Reliability in LLM Agent Benchmarks}
+
+\author{\name Haijun Song \email haijunsong@bupt.edu.cn \\
+      \addr Beijing University of Posts and Telecommunications}
+
+\newcommand{\fix}{\marginpar{FIX}}
+\newcommand{\new}{\marginpar{NEW}}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+An LLM agent's performance on a multi-step task is a probability distribution, not a point score, yet leaderboards and default Binomial models collapse it into single averages. On \texttt{SWE-rebench Python} ($T=95$ common tasks), \texttt{gpt-5.6-sol} and \texttt{glm-5.2} tie on \texttt{pass@1} ($-0.6$\,pp, 95\% CI $[-6.5, +5.3]$) yet diverge by $+13.7$\,pp ($[+6.3, +22.1]$, exact McNemar $p=0.0024$) on five-trial consistency (\texttt{pass\^{}5}) and $-15.8$\,pp ($[-24.2, -7.4]$, $p=0.0007$) on best-of-five ceiling (\texttt{pass@5}), reversing the winner between unattended automation and best-of-$N$ search in $99.92\%$ of paired task resamples. Auditing 89,508 raw trajectories across four public multi-trial archives (plus two auxiliary repositories), we organize multi-trial reliability evaluation as a three-stage measurement methodology in which each stage establishes the prerequisite for the next: (i) a forensic data-hygiene audit uncovering nine source-pinned silent defects---including 4,952 double-ingested \texttt{Terminal-Bench 2.0} rows (100\% matching Harbor \texttt{trial\_name} duplicates) and $15.13\times$ snapshot bloat---yielding 84,556 deduplicated trajectories and a standalone audit-and-estimation CLI; (ii) an exact second-moment flip decomposition calibrated on five same-harness A/A controls that separates rollout noise from 18--23\,pp RMS bundled cross-harness shifts masked by 0.3--1.5\,pp mean deltas, establishing via graph rank deficiency and cross-harness transfer failure why reliability modeling must condition on a fixed harness; and (iii) deployable low-budget fixed-harness workflows powered by a parsimonious Beta-Binomial IRT model building on concurrent Bayesian overdispersion literature. Conditional on 1D Rasch means, five-trial counts remain sharply U-shaped even under 2PL/MIRT; a single conjugate overdispersion scalar $\rho$ with IRT task pooling drives cell-level calibration and posterior-guided adaptive retesting (outperforming naive heuristics across real archive completion, real disjoint future-$k=2$ rollouts, and calibrated or misspecified future-5 simulations, while matching or beating logit-normal IRT and Beta-mixture baselines at $n=2$), whereas per-model overdispersion $\rho_m$ recovers roughly two-thirds of extreme $n=2$ reliability contrasts ($+8.9$\,pp vs.\ $+3.5$\,pp global, truth $+13.7$\,pp; model-only Beta recovers $+12.5$\,pp at higher cell Brier) for minimal distribution leaderboard cards at 60\% lower rollout compute.
+\end{abstract}
+
+% =============================================================================
+\section{Introduction: Point Estimates Collapse Multi-Trial Distributions}
+\label{sec:intro}
+% =============================================================================
+
+Open almost any LLM agent leaderboard today and each model is summarized by one scalar: \texttt{pass@1}, the average success rate of a single run. Yet as recent analyses of agentic evaluation stochasticity emphasize \citep{bjarnason2026randomness}, when an agent executes dozens of tool calls inside an evaluation harness (also termed an agent scaffold) interacting with a stateful repository or API environment, its outcome on a fixed task is intrinsically a \emph{probability distribution}---shaped by early reasoning-path branching, multi-step error compounding, and stochastic environment feedback. Repeated rollouts do not manufacture variance; they merely reveal an already present distribution.
+
+Collapsing that distribution into a single point hides differences that directly govern deployment. As an illustrative post-hoc contrast of near-tied \texttt{pass@1} models selected from the 23-model cleaned \texttt{SWE-rebench Python} cohort \citep{badertdinov2025swerebench} to concretely visualize dispersion effects quantified across our full 84,556-rollout archive, consider three late-2026 frontier models evaluated across five independent rollouts on the exact same $T=95$ tasks (Figure~\ref{fig:hero}A). On \texttt{pass@1}, \texttt{gpt-5.6-sol} ($55.8\%$) and \texttt{glm-5.2} ($56.4\%$) are statistically indistinguishable ($\Delta = -0.6$\,pp, paired 10,000$\times$ task-cluster bootstrap 95\% CI $[-6.5, +5.3]$\,pp, paired permutation $p = 0.892$), with \texttt{minimax-m3} close behind ($50.7\%$). By the Law of Total Variance, $\mu(1-\mu) = \mathbb{E}_t[p_t(1-p_t)] + \operatorname{Var}_t(p_t)$: at matched benchmark mean $\mu$, a deterministic specialist exhibits \emph{low within-task rollout variance} $\mathbb{E}_t[p_t(1-p_t)]$ and correspondingly \emph{high cross-task polarization} $\operatorname{Var}_t(p_t)$ (concentrating task pass probabilities near $0$ or $1$, which raises convex \texttt{pass\^{}5} and lowers concave \texttt{pass@5}), whereas a high-variance explorer exhibits high within-task rollout variance and lower cross-task polarization. Evaluating 5/5 consistency (\texttt{pass\^{}5}, passing all five runs; \citealt{yao2024taubench}) alongside best-of-five ceiling (\texttt{pass@5}; \citealt{chen2021evaluating}) separates them sharply:
+\begin{itemize}[leftmargin=1.5em,itemsep=2pt]
+  \item \texttt{gpt-5.6-sol} behaves like a deterministic specialist: $48.4\%$ 5/5 consistency (\texttt{pass\^{}5}, 95\% CI $[37.9, 57.9]$) and $61.1\%$ \texttt{pass@5} ($[51.6, 70.5]$). On $87.4\%$ of tasks ($[80.0, 93.7]$), it either passes all five runs ($48.4\%$) or fails all five ($38.9\%$).
+  \item \texttt{glm-5.2} behaves like a high-variance explorer: its \texttt{pass\^{}5} drops to $34.7\%$ ($-13.7$\,pp behind \texttt{gpt-5.6-sol}; paired 95\% CI $[+6.3, +22.1]$\,pp, exact McNemar $15\text{ vs.\ }2$, $p = 0.0024$, paired permutation $p = 0.0025$), while its \texttt{pass@5} rises to $76.8\%$ ($+15.8$\,pp ahead; paired 95\% CI $[-24.2, -7.4]$\,pp, exact McNemar $2\text{ vs.\ }17$, $p = 0.0007$, permutation $p = 0.0011$).
+  \item \texttt{minimax-m3} spans a $48.4$\,pp spread ($[37.9, 59.0]$\,pp) between \texttt{pass@5} ($73.7\%$) and \texttt{pass\^{}5} ($25.3\%$; reversing against \texttt{gpt-5.6-sol} by $+23.2$\,pp on \texttt{pass\^{}5}, $p = 3.0\times 10^{-6}$, vs.\ $-12.6$\,pp on \texttt{pass@5}, $p = 0.0042$).
+\end{itemize}
+An evaluator selecting a model for unattended production automation (5/5 consistency) and one running verifier-gated best-of-$N$ search (\texttt{pass@5}) pick opposite winners---a decision reversal invisible to \texttt{pass@1} that holds in $99.92\%$ of 10,000 paired task resamples (against both \texttt{glm-5.2} and \texttt{minimax-m3}).
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\textwidth]{figures/fig_tmlr_overview.pdf}
+  \caption{\textbf{Distributions, not points: visual overview of the paper.}
+  \textbf{(A)} Schematic 10-task $\times$ 5-trial dot matrices with identical $28/50 = 56\%$ \texttt{pass@1}: \texttt{gpt-5.6-sol} succeeds or fails cleanly by task (real \texttt{SWE-Py} \texttt{pass\^{}5} $= 48.4\%$, $87\%$ all-pass/all-fail), whereas \texttt{glm-5.2} exhibits broad coin-flipping (\texttt{pass\^{}5} $= 34.7\%$, $-13.7$\,pp).
+  \textbf{(B)} Observed 5-trial outcomes on \texttt{TB2} ($N=2{,}660$) are sharply U-shaped ($65\%$ at $0/5$ or $5/5$): Binomial 1D Rasch misses the U-shape (TVD $10\%$), while adding a single Beta-Binomial scalar ($\hat{\rho} \approx 0.22$) matches both full-5 ($1.4\%$) and held-out future rollouts ($\approx 0.5\%$).
+  \textbf{(C)} Closed-form Empirical-Bayes updates recover 5-trial reliability from $n=2$ rollouts ($-60\%$ compute), cutting \texttt{TB2} leaderboard MAE from $9.5$\,pp (plug-in) to $2.4$\,pp (and $1.3$\,pp with adaptive $n_{\text{avg}}=2.9$).}
+  \label{fig:hero}
+\end{figure}
+
+Auditing 89,508 raw trajectories across four public multi-trial archives (\texttt{Terminal-Bench 2.0}, \texttt{SWE-rebench Python}, \texttt{SWE-rebench Multilingual}, and \texttt{Exgentic v2}), supplemented by auxiliary audits of \texttt{SWE-Verified 500} and \texttt{Every Eval Ever}, we present a sequential three-stage measurement methodology in which each stage establishes the prerequisite for the next---verifying raw $(k,n)$ trial integrity (Section~\ref{sec:hygiene}), establishing conditioning-domain identifiability across harnesses (Section~\ref{sec:flips}), and performing low-budget distributional estimation and adaptive design (Sections~\ref{sec:betabinomial}--\ref{sec:standards})---unified by one two-level view where each model--task cell carries a latent pass probability $P_{m,t}\in [0,1]$ and isolated rollouts are conditionally independent Bernoulli draws given $P_{m,t}$. Rather than claiming to invent distributional agent evaluation \citep{bjarnason2026randomness} or Beta-Binomial overdispersion modeling \citep{skellam1948probability,buran2026benchmarks,manousaridis2026bayesian,tironi2026fewtrials}, our paper contributes three linked empirical and operational advances:
+
+\begin{enumerate}[leftmargin=1.5em,itemsep=2pt]
+  \item \textbf{Stage 1 --- Forensic multi-archive data-hygiene audit and CLI (Section~\ref{sec:hygiene}, Appendix~\ref{app:forensics}):} We uncover nine source-pinned silent ingestion defects across public logs and evaluation converters---including 4,952 double-ingested \texttt{Terminal-Bench 2.0} rows verified 100\% against Harbor \texttt{trial\_name} IDs and $15.13\times$ snapshot inflation in \texttt{Every Eval Ever}---producing 84,556 cleaned trajectories and a standalone CLI (\codepath{agent_reliability_audit.py}) pairing four diagnostic audit gates with $n=2\to k$ Beta-Binomial distribution-card extrapolation ($M<5$ model-only fallback, offline task-cluster bootstrap 95\% CIs) and adaptive retest queue export.
+  \item \textbf{Stage 2 --- Cross-harness flip decomposition and conditioning-domain identifiability (Section~\ref{sec:flips}, Appendix~\ref{app:bridge}):} Using an unbiased second-moment identity validated on five same-harness A/A controls, we separate ordinary rollout noise from 18--23\,pp RMS bundled cross-harness shifts that cancel in leaderboard averages ($0.3$--$1.5$\,pp mean deltas) and widen across \texttt{Exgentic v2} domains, demonstrating via bipartite rank deficiency and cross-harness transfer failure why reliability modeling must condition on a fixed harness.
+  \item \textbf{Stage 3 --- Low-budget fixed-harness estimation and adaptive design (Sections~\ref{sec:betabinomial}--\ref{sec:standards}):} Building on concurrent Bayesian overdispersion models \citep{buran2026benchmarks,manousaridis2026bayesian,tironi2026fewtrials}, we adopt single-scalar Beta-Binomial IRT as a parsimonious conjugate tool---benchmarked head-to-head against 2PL/MIRT, logit-normal IRT, and $K\in\{2,3\}$ Beta mixtures---and operationalize it into $n=2\to 5$ Empirical-Bayes extrapolation at 60\% lower compute (where IRT task pooling drives cell accuracy, per-model overdispersion $\rho_m$ recovers roughly two-thirds of extreme outlier contrasts, and offline task-cluster bootstrap supplies calibrated intervals) plus posterior-guided adaptive retesting validated on real archive completion, real disjoint future-$k=2$ rollouts, and calibrated or misspecified future-5 simulations, culminating in a minimal distribution leaderboard card (Section~\ref{sec:standards}).
+\end{enumerate}
+
+\paragraph{Scope Statement.}
+We use Item Response Theory \citep{rasch1960probabilistic} and Beta-Binomial overdispersion strictly as parsimonious statistical calibration and experimental-design tools rather than claims about latent psychological constructs or distributional novelty. Appendix~\ref{app:passive_mtmm} provides a Campbell--Fiske negative control showing that passively aggregating cross-organization leaderboards cannot separate institutional rubric effects from domain skills ($r = +0.66$ within Artificial Analysis verticals vs.\ $-0.06$ against Vals verticals covering the same domains).
+
+% =============================================================================
+\section{Multi-Trial Archives and Data Hygiene Prerequisite}
+\label{sec:hygiene}
+% =============================================================================
+
+Multi-trial reliability modeling requires raw per-rollout binary outcomes $(k_{m,t}, n_{m,t})$ whose multiplicity $n_{m,t}$ reflects independent runs. Table~\ref{tab:funnel} gives the exact accounting funnel from raw public records to every modeling slice in the paper; all three row-count columns sum exactly to their stated totals.
+
+\begin{table}[t]
+  \centering
+  \scriptsize
+  \setlength{\tabcolsep}{3.0pt}
+  \caption{\textbf{Complete sample-size accounting funnel across all audited corpora.} Raw multi-trial rows ($89{,}508$) minus $4{,}952$ physical duplicate rows in \texttt{Terminal-Bench 2.0} (\texttt{TB2}) yield $84{,}556$ unique trajectories; documented slice filters yield $74{,}861$ primary modeling rows. Here \texttt{t2} denotes the \texttt{terminus-2} harness, \texttt{Open-4} denotes the four trace-bearing \texttt{TB2} harnesses (\texttt{terminus-2}, \texttt{mini-swe-agent}, \texttt{OpenHands}, \texttt{claude-code}), and \texttt{swelike-py} denotes the primary \texttt{SWE-rebench Python} (\texttt{SWE-Py}) harness.}
+  \label{tab:funnel}
+  \resizebox{\textwidth}{!}{%
+  \begin{tabular}{@{}lrrrll@{}}
+    \toprule
+    \textbf{Corpus} & \textbf{Raw Rows} & \textbf{Unique (Dedup)} & \textbf{Modeling Slice} & \textbf{Model Cells $N$} & \textbf{Cleaning / Slice Rule} \\
+    \midrule
+    \texttt{TB2} & 52,104 & 47,152 & 47,152 & \texttt{t2}: 2,660 ($n=5$); \texttt{Open-4}: $29\times 89\times 4$ (sparse, $b=18$) & Physical dedup ($-4{,}952$) on (harness, model, task, pass, dur, tokens) \\
+    \texttt{SWE-rebench Py} & 18,468 & 18,468 & 10,920$^*$ & 2,181 ($n=5$, 10,905 rows) & \texttt{swelike-py}; drop 15 leaked tasks + failed \texttt{deepseek-v3.2} \\
+    \texttt{SWE-rebench Multi} & 8,880 & 8,880 & 7,770 & 1,554 ($100\%$ $n=5$) & 14 models (13 \texttt{swelike}, 1 \texttt{cursor}$^\dagger$) $\times 111$ tasks $\times 5$ \\
+    \texttt{Exgentic v2} & 10,056 & 10,056 & 9,019$^\ddagger$ & $M=2$--$5 \times 4$ harnesses (6 benches) & Balanced 4-harness shared-model slice ($-1{,}037$ partial-harness rows) \\
+    \midrule
+    \textbf{4-Ecosystem Total} & \textbf{89,508} & \textbf{84,556} & \textbf{74,861} & --- & Exact column sums across all four multi-trial archives \\
+    \midrule
+    \texttt{SWE-Verified 500} & 182 dirs & 173 clean & 173 clean & $58\times 500$ (1-trial) & Auxiliary audit: drop 7 incomplete dirs + 2 corrupted JSONs \\
+    \texttt{EEE Snapshots} & 1,178,889 & 77,924 & 77,924 & $632\times 50$ (7,748 cells) & Auxiliary audit: latest \texttt{retrieved\_timestamp} ($15.13\times$ compression) \\
+    \bottomrule
+  \end{tabular}}
+  \vspace{2pt}
+  {\raggedright \scriptsize $^*$\texttt{SWE-Py} modeling slice comprises $2{,}181\times 5 + 3\times 4 + 1\times 3 = 10{,}920$ rows; exact-$n=5$ analyses use the $2{,}181$ complete cells ($10{,}905$ rows). $^\dagger$Both full-14 and \texttt{swelike}-only 13 results appear in Table~\ref{tab:cfg_sens} and Appendix~\ref{app:diagnostics}. $^\ddagger$Sum of the six \texttt{Exgentic v2} suites in Table~\ref{tab:exgentic_ci} ($1{,}959+1{,}948+878+1{,}719+1{,}715+800 = 9{,}019$). \par}
+\end{table}
+
+Raw public logs require physical deduplication prior to modeling because silent ingestion defects distort trial counts without raising errors. In \texttt{Terminal-Bench 2.0} (\texttt{TB2}), 4,952 of 52,104 raw rows are exact \texttt{trial\_name} and physical-telemetry duplicates double-ingested across legacy web-export and UUID-bearing Harbor dumps. Forensic verification against all 14 raw upstream columns confirms 100.0\% row-for-row set equality (0 false positives, 0 false negatives) between our physical-telemetry key and Harbor's unique random 7-character base-62 \texttt{trial\_name} suffix (collision probability $2.84\times 10^{-13}$ per pair), while showing 0/47,152 coincidental collisions among unique runs; naive full-row deduplication misses all 4,952 duplicates (dropping 0 rows) because every legacy copy omits \texttt{trial\_id}/timestamps and contains unresolved \texttt{\$NN} Flight-stream string placeholders. These duplicates inflate 623 \texttt{terminus-2} cells (plus 356 cells in \texttt{mini-swe-agent} and \texttt{OpenHands}) to $n=8$--$12$ and bias estimated overdispersion upward ($\hat{\rho}: 0.228 \to 0.260$); Appendix~\ref{app:forensics} (Table~\ref{tab:tb2_dedup_sens}) verifies that all clean deduplication definitions---including zero-dedup restriction to untouched raw $n=5$ cells ($N=2{,}133$)---yield invariant $\hat{\rho}\in[0.228,0.234]$, Binomial bias ($+5.8/-4.6$ to $-5.0$\,pp), and $n=2\to 5$ MAE ($2.36$--$2.49$\,pp). In \texttt{SWE-rebench Python} (\texttt{SWE-Py}, primary harness \texttt{swelike-py}), 15 of 110 tasks contain asymmetric CLI prompt enrichments and one \texttt{deepseek-v3.2} configuration suffered a $94\%$ failure rate; we exclude both from the primary $23\times 95$ slice and verify configuration invariance in Appendix~\ref{app:bb_details}. Auxiliary audits of \texttt{SWE-Verified 500}, \texttt{Every Eval Ever} (\texttt{EEE}), and \texttt{inspect\_scout} reveal further variance-flattening, upward \texttt{.max()} snapshot inflation, and downward JSON/retry corruption defects. We defer all nine source-pinned forensic cases and our standalone audit-and-estimation CLI (\codepath{agent_reliability_audit.py}) to Appendix~\ref{app:forensics}; all downstream analyses use strictly cleaned slices (Table~\ref{tab:funnel}), preserving verbatim upstream model identifiers after collision-auditing 1,435 raw model names pooled across all six corpora.
+
+% =============================================================================
+\section{Separating Rollout Noise from Bundled Cross-Harness Shifts}
+\label{sec:flips}
+% =============================================================================
+
+Before fitting multi-trial reliability models, a diagnostic question comes first: can outcomes from different agent harnesses be pooled for the same model, or must modeling condition on a single harness? Public archives present an apparent puzzle. On single-trial \texttt{SWE-Verified 500} (173 clean submissions), models evaluated across $\ge 3$ harnesses flip pass/fail outcomes on 18\% to 67\% of tasks (e.g., $48\%$ for \texttt{gpt-4o} across 7 harnesses). Yet on five-trial \texttt{TB2}, the three largest open harnesses---\texttt{terminus-2} (\texttt{t2}), \texttt{mini-swe-agent} (\texttt{mini}), and \texttt{OpenHands}---yield nearly identical leaderboard averages, with signed paired mean differences of only $+0.3$ to $+1.5$\,pp. Are single-trial cross-harness flips mostly ordinary Bernoulli rollout noise, or do harnesses swap which tasks succeed while canceling in the aggregate mean?
+
+\subsection{Exact Second-Moment Flip Decomposition and Internal A/A Controls}
+
+Under our two-level model, let $Y_A \sim \operatorname{Bernoulli}(p_A)$ and $Y_B \sim \operatorname{Bernoulli}(p_B)$ be independent single-trial outcomes for the same model and task under harnesses $A$ and $B$. Expanding the single-trial disagreement probability yields an exact algebraic split between within-harness randomness and squared item-level shift:
+\begin{equation}
+  \underbrace{\mathbb{P}(Y_A \neq Y_B)}_{\text{Cross-harness 1-trial flip}}
+  =
+  \underbrace{\frac{1}{2}\big[2p_A(1-p_A) + 2p_B(1-p_B)\big]}_{\text{Average within-harness 1-trial noise}}
+  +
+  \underbrace{(p_A - p_B)^2}_{\text{Excess flip rate (squared shift)}}.
+  \label{eq:flip_identity}
+\end{equation}
+With $n_A, n_B \ge 2$ independent trials per cell, $\hat{v}_A = \frac{2 k_A(n_A - k_A)}{n_A(n_A - 1)}$ is the exact finite-sample unbiased estimator of $2p_A(1-p_A)$, and $\hat{p}_A(1-\hat{p}_B) + (1-\hat{p}_A)\hat{p}_B$ is unbiased for $\mathbb{P}(Y_A \neq Y_B)$. Subtracting them yields an exact unbiased estimator of $\mathbb{E}[(p_A - p_B)^2]$ (in squared probability units), whose square root $\sqrt{\mathbb{E}[(p_A - p_B)^2]}$ is the \emph{root-mean-square} (RMS) item-level pass-rate shift in percentage points.
+
+\paragraph{Calibration Check: Five Internal A/A Null Controls.}
+Before applying Eq.~\eqref{eq:flip_identity} across harnesses, we test whether it remains centered on zero when $p_A = p_B$ by construction. Across all five deduplicated exact-$n=5$ corpora (\texttt{TB2 terminus-2}, \texttt{mini-swe-agent}, \texttt{OpenHands}, \texttt{SWE-Py}, and \texttt{SWE-Multi}), randomly splitting each cell's five \emph{same-harness} rollouts into pseudo-harnesses $A$ ($n_A=2$) vs.\ $B$ ($n_B=3$) over 200 replicates yields 15\%--18\% raw cross-split flips, yet Eq.~\eqref{eq:flip_identity}'s excess flip centers on zero across all five corpora (within $\pm 0.06\%$, with every 95\% null interval bracketing zero; Appendix~\ref{app:bridge}, Table~\ref{tab:aa_null}). Internal A/A splits certify estimator unbiasedness and within-batch exchangeability; they do not rule out cross-time API or endpoint drift between separately collected harness archives, which remains folded into our bundled-shift interpretation below.
+
+\begin{table}[t]
+  \centering
+  \scriptsize
+  \setlength{\tabcolsep}{3.0pt}
+  \caption{\textbf{Exact unbiased flip decomposition on 5-trial \texttt{TB2} harness pairs.} Signed leaderboard differences ($\bar{p}_A - \bar{p}_B$) are tiny ($+0.3$ to $+1.5$\,pp), yet opposite-sign item shifts produce $18.0$--$22.7$\,pp RMS bundled divergence across 100\% of shared models ($13/13$, $12/12$, $9/9$ individually positive). Parentheses on $|\Delta \hat{p}| \ge 40$\,pp give the calibrated same-harness Beta-Binomial null ($9.9\%$--$11.1\%$; observed rates are $1.71\times$--$2.06\times$ null). Because shared model cohorts are modest ($M=9$--$13$), we report both 2,000$\times$ model-clustered bootstrap CIs and conservative two-way CGM (model+task clustered, two-sided, $\text{df} = M-1$) $t$-statistics.}
+  \label{tab:flip}
+  \resizebox{\textwidth}{!}{%
+  \begin{tabular}{@{}lrrrrrrrrrr@{}}
+    \toprule
+    \textbf{TB2 Pair} & \textbf{$M$ / Cells} & \textbf{Mean $\Delta$} & \textbf{Within} & \textbf{Cross} & \textbf{Excess $\mathbb{E}[\Delta p^2]$} & \textbf{RMS Shift} & \textbf{2-Way CGM $t$ ($p$)} & \textbf{$|\Delta \hat{p}| \ge 40$\,pp {\tiny (Null)}} & \textbf{FDR $<.05$} \\
+    \midrule
+    \texttt{t2 vs.\ mini}        & 13 / 1,156 & $+0.33$\,pp & 15.30\% & 18.55\% & \textbf{+3.25\%} {\tiny [2.34, 4.05]} & \textbf{18.0\,pp} {\tiny [15.3, 20.1]} & 5.53 ($1.3\text{e-}4$) & 17.0\% {\tiny (9.9\%)}  & 0 / 1,156 \\
+    \texttt{t2 vs.\ openhands}   & 12 / 1,066 & $+1.50$\,pp & 16.87\% & 22.00\% & \textbf{+5.13\%} {\tiny [3.98, 6.25]} & \textbf{22.7\,pp} {\tiny [20.0, 25.0]} & 6.53 ($4.3\text{e-}5$) & 22.8\% {\tiny (11.1\%)} & 0 / 1,066 \\
+    \texttt{mini vs.\ openhands} &  9 /   801 & $+0.31$\,pp & 16.28\% & 20.81\% & \textbf{+4.53\%} {\tiny [3.09, 5.91]} & \textbf{21.3\,pp} {\tiny [17.6, 24.3]} & 4.89 ($1.2\text{e-}3$) & 20.6\% {\tiny (10.7\%)} & 0 /   801 \\
+    \bottomrule
+  \end{tabular}}
+\end{table}
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\textwidth]{figures/fig_tmlr_flips.pdf}
+  \caption{\textbf{Cross-harness flip decomposition, archive-level domain divergence, and design bridges.}
+  \textbf{(A)} Common-task bridge-removal curve on \texttt{TB2 Open-4} ($29\text{m}\times 4\text{s}\times 89\text{t}$; full proof and slice table in Appendix~\ref{app:bridge}): pruning bridges $b=18\to 1$ inflates mean $\operatorname{SE}(\hat{\gamma}_s)$ by $3.25\times$; $b=0$ collapses Fisher rank to $117/120$.
+  \textbf{(B)} Exact 5-trial flip decomposition on \texttt{TB2} via Eq.~\eqref{eq:flip_identity}: 77\%--83\% is within-harness noise, while excess flips ($+3.3\%$--$5.1\%$) expose $18.0$--$22.7$\,pp RMS item-level shifts beneath $0.3$--$1.5$\,pp mean ties.
+  \textbf{(C)} Domain variance partition on balanced \texttt{Exgentic v2} (9,019 rows across 4 harnesses; \citealt{bandel2026exgentic}): bundled harness and $M\times H$ variance rises from $1.5\%$ on \texttt{SWE-bench} ($M=5$) to $7.8\%$--$22.1\%$ on \texttt{TAU2} tool-use suites ($M=4$).}
+  \label{fig:flips}
+\end{figure}
+
+\subsection{Mean-Level Cancellation, Archive-Level Domain Spread, and Attribution Limits}
+
+Table~\ref{tab:flip} and Figure~\ref{fig:flips}B resolve this discrepancy. First, 77\%--83\% of single-trial cross-harness flips are ordinary within-harness rollout randomness. Second, beneath near-zero signed mean gaps ($+0.3$ to $+1.5$\,pp), excess flips rise to $+3.3\%$--$5.1\%$ (positive for every shared model), exposing 18--23\,pp RMS bundled item-level shifts where $17\%$--$23\%$ of cells swing by $\ge 40$\,pp ($\sim 2\times$ the calibrated same-harness null) while canceling in the aggregate mean. Third, per-cell Fisher exact tests at $n=5$ clear BH-FDR $< 0.05$ on zero cells (Table~\ref{tab:flip}), showing why pooled Eq.~\eqref{eq:flip_identity} estimation is necessary at $n=5$.
+
+Extending to the balanced four-harness slice of \texttt{Exgentic v2} \citep{bandel2026exgentic} (9,019 crossed runs across six benchmarks; Figure~\ref{fig:flips}C; 500$\times$ stratified bootstrap CIs in Appendix~\ref{app:bridge}, Table~\ref{tab:exgentic_ci}), bundled harness and model$\times$harness variance accounts for just 1.5\% of total outcome variance on \texttt{SWE-bench} ($M=5$; $40\%$ of non-task variance) and 1.9\% on \texttt{BrowseComp+} ($M=5$). Across the three dual-control \texttt{TAU2} tool-use suites \citep{barres2025tau2} ($M=4$ each), bundled harness variance rises to 7.8\% (Airline), 16.7\% (Retail), and 22.1\% (Telecom), with non-overlapping 95\% CIs against \texttt{SWE-bench} and inverted harness rankings across suites (Spearman $r_s = -0.80$ between \texttt{BrowseComp+} and \texttt{TAU2-Airline}; \texttt{AppWorld} reaches $12\%$ with $M=2$ shared models).
+
+\paragraph{Attribution Limits and Why Modeling Conditions on One Harness.}
+Switching harnesses changes a bundle of context-indexed conditions---prompting, error truncation, tool schemas, step caps, and in observational archives potentially endpoint snapshots or decoding defaults---and variance shares depend on each benchmark's task-difficulty spread as well as domain. We therefore interpret Table~\ref{tab:flip} strictly as observational \emph{bundled cross-harness shifts} and treat the \texttt{Exgentic v2} spread as an archive-level caution against extrapolating coding results to tool-use suites rather than a universal domain law.
+
+Four converging empirical results show why an additive cross-harness model ($\theta_m + \gamma_s - b_t$; cf.\ \citealt{bulut2026scaffold}) cannot replace conditioning on a fixed harness in Section~\ref{sec:betabinomial}:
+(i)~\emph{Structural rank deficiency:} both full multi-harness \texttt{SWE-rebench} archives fragment into $C=2$ disconnected islands ($\lambda_2(G_{\text{MS}})=0$, Appendix~\ref{app:bridge}), leaving additive offsets $\gamma_s$ unidentified (even connected designs require bridge runs; Figure~\ref{fig:flips}A).
+(ii)~\emph{Cross-harness transfer failure (Table~\ref{tab:cross_harness_transfer}):} on fully connected \texttt{TB2 Open-4}, transferring \texttt{terminus-2} parameters ($\hat{\rho}=0.232$, $N=2{,}660$) to the three other open harnesses---even with an oracle target-fitted scalar offset $\gamma_s$---inflates residual overdispersion $\hat{\rho}$ by $+29\%$ to $+72\%$, roughly doubles \texttt{pass@5} leaderboard MAE ($1.7\times$--$2.3\times$) and inflates \texttt{pass@1} MAE $5\times$--$13\times$, losing $-152.7$ nats across $2{,}812$ target cells (\texttt{claude-code} two-way CGM $p=0.038$).
+(iii)~\emph{Pooled additive distortion and bias--variance trade-off:} jointly fitting additive $\theta_m + \gamma_s - b_t$ across all $5{,}472$ \texttt{TB2 Open-4} exact-$n=5$ cells still inflates $\hat{\rho}$ by $+25\%$ ($0.226 \to 0.282$, and $0.228 \to 0.359$ on \texttt{claude-code}) and degrades \texttt{(model, harness)} \texttt{pass@1} MAE $4.2\times$ ($0.51 \to 2.14$\,pp). Relaxing only model ability to $\theta_{m,s}$ with shared $b_t$ edges fully unpooled $b_{s,t}$ on pooled 5-fold OOF LL ($+22.2$ nats, $p=0.566$) by avoiding small-$M$ task-difficulty variance on \texttt{claude-code} ($M=7$), yet still forces unmodeled harness$\times$task shifts into inflated $\hat{\rho}$ ($0.272$ overall; $0.356$ on \texttt{claude-code}).
+(iv)~\emph{Harness-conditioned volatility:} per-model overdispersion offsets $u_m$ vanish across harnesses ($r=-0.02$ into \texttt{mini-swe-agent}; Section~\ref{sec:three_whys} and Appendix~\ref{app:diagnostics}). Complete nested 5-fold CV, L2 sensitivity, and $n=2\to 5$ pooling ablations appear in Appendix~\ref{app:bridge} (Table~\ref{tab:cross_harness_pool}). Accordingly, Section~\ref{sec:betabinomial} conditions on a fixed benchmark and harness.
+
+\begin{table}[t]
+  \centering
+  \scriptsize
+  \setlength{\tabcolsep}{3.2pt}
+  \caption{\textbf{Cross-harness parameter transfer failure on \texttt{TB2 Open-4} (exact-$n=5$ cells).} Transferring Beta-Binomial 1D Rasch parameters from \texttt{terminus-2} (source $\hat{\rho}=0.232$, $N=2{,}660$) with a best-case oracle target-fitted scalar offset $\gamma_s$ vs.\ in-harness 5-fold CV on the exact same shared-model target cells ($2{,}812$ total cells). Additive transfer inflates residual $\hat{\rho}$ by $+29\%$--$+72\%$, loses $-152.7$ nats overall, and degrades \texttt{pass@1}/\texttt{pass@5} leaderboard MAE by $5\times$--$13\times$ and $1.7\times$--$2.3\times$.}
+  \label{tab:cross_harness_transfer}
+  \resizebox{\textwidth}{!}{%
+  \begin{tabular}{@{}lrrrrrr@{}}
+    \toprule
+    \textbf{Target Harness ($M$ / Cells)} & \textbf{Residual $\hat{\rho}$ (Trf vs.\ In)} & \textbf{OOF $\Delta$LL ($p_{\text{CGM}}$)} & \textbf{\texttt{pass@1} MAE (pp)} & \textbf{\texttt{pass@5} MAE (pp)} & \textbf{\texttt{pass\^{}5} MAE (pp)} & \textbf{Brier \texttt{@5} (Trf vs.\ In)} \\
+    \midrule
+    \texttt{mini-swe-agent} ($13$ / $1{,}150$) & 0.312 vs.\ 0.241 ($+29\%$) & $-13.2$ ($0.674$) & 2.56 vs.\ \textbf{0.45} & 4.83 vs.\ \textbf{2.07} & 2.44 vs.\ \textbf{1.80} & .1246 vs.\ \textbf{.1142} \\
+    \texttt{openhands} ($12$ / $1{,}062$)      & 0.319 vs.\ 0.210 ($+52\%$) & $-59.6$ ($0.094$) & 5.44 vs.\ \textbf{0.42} & 5.55 vs.\ \textbf{2.92} & 4.74 vs.\ \textbf{2.19} & .1315 vs.\ \textbf{.1293} \\
+    \texttt{claude-code} ($7$ / $600$)         & 0.379 vs.\ 0.220 ($+72\%$) & \textbf{$-$79.9 ($0.038$)} & 3.29 vs.\ \textbf{0.60} & 4.27 vs.\ \textbf{2.54} & 3.03 vs.\ \textbf{2.45} & .1196 vs.\ \textbf{.0958} \\
+    \bottomrule
+  \end{tabular}}
+\end{table}
+
+% =============================================================================
+\section{Modeling Multi-Trial Agent Distributions with Beta-Binomial IRT}
+\label{sec:betabinomial}
+% =============================================================================
+
+Conditioning on a fixed benchmark and harness, we now address the central statistical problem: \emph{how should we model the distribution of multi-trial counts $(k_{m,t}, n)$, and what experimental-design workflows does that distribution support?} Table~\ref{tab:notation} summarizes our notation and estimators.
+
+\begin{table}[t]
+  \centering
+  \scriptsize
+  \setlength{\tabcolsep}{4.5pt}
+  \caption{\textbf{Summary of notation and estimators used in Section~\ref{sec:betabinomial}.} Throughout the paper, $\rho$ denotes Beta-Binomial overdispersion, $r_s$ denotes Spearman rank correlation, $M$ denotes model count, and $\nu_\rho$ denotes Beta concentration.}
+  \label{tab:notation}
+  \begin{tabular}{@{}ll@{}}
+    \toprule
+    \textbf{Symbol / Estimator} & \textbf{Definition and Role} \\
+    \midrule
+    $P_{m,t}$ vs.\ $p_{m,t}$ & Latent cell pass probability vs.\ 1D Rasch mean $p_{m,t} = \sigma(\theta_m - b_t)$ \\
+    $\rho,\; \nu_\rho$ & Intra-cell overdispersion $\operatorname{Corr}(Y_1, Y_2)$ and Beta concentration $\nu_\rho = (1-\rho)/\rho$ \\
+    \texttt{pass@k} vs.\ \texttt{pass\^{}k} & Best-of-$k$ ceiling $1-(1-P)^k$ vs.\ all-$k$ consistency $P^k$ (5/5 consistency at $k=5$) \\
+    \texttt{Binomial IRT} / \texttt{IRT BB\_Prior} & Zero-trial predictions from 1D Rasch with $\rho=0$ vs.\ Beta-Binomial $\hat{\rho} > 0$ \\
+    \texttt{IRT BB\_Post} / \texttt{IRT BB\_Model\_Post} & $n=2$ conjugate posterior with global $\hat{\rho}$ vs.\ per-model overdispersion $\hat{\rho}_m$ \\
+    \texttt{Model-Only BB\_Post} & Independent per-model $\operatorname{Beta}(\alpha_m,\beta_m)$ posterior without IRT task pooling (viable at $M=1$) \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\subsection{From Binomial Failure to Single-Scalar Beta-Binomial IRT}
+\label{sec:three_whys}
+
+\paragraph{1. Why the Binomial 1D Rasch default fails.}
+Standard Binomial IRT assumes that conditional on 1D model ability $\theta_m$ and task difficulty $b_t$, the cell pass probability $p_{m,t} = \sigma(\theta_m - b_t)$ is a fixed constant, $k_{m,t} \sim \operatorname{Binomial}(n, p_{m,t})$. Whenever true cell pass probabilities $P_{m,t}$ vary stochastically around their 1D expectation $p = \mathbb{E}[P_{m,t}]$, Binomial IRT incurs a provable directional bias:
+\begin{proposition}[Direction of Binomial IRT Miscalibration]
+\label{prop:jensen}
+For any integer $k \ge 2$ and any non-degenerate random variable $P \in [0,1]$ with mean $p = \mathbb{E}[P]$,
+\begin{equation}
+  \mathbb{E}\big[1 - (1-P)^k\big] < 1 - (1-p)^k
+  \qquad\text{and}\qquad
+  \mathbb{E}\big[P^k\big] > p^k.
+\end{equation}
+\end{proposition}
+\begin{proof}
+For $k \ge 2$, $1-(1-x)^k$ is strictly concave and $x^k$ is strictly convex on $(0,1)$; strict Jensen's inequality gives both bounds immediately.
+\end{proof}
+
+Empirically, conditional on 1D Rasch means, Binomial IRT is strongly miscalibrated across all three exact-$n=5$ benchmarks (\texttt{TB2 terminus-2}, \texttt{SWE-Py}, \texttt{SWE-Multi}; complete 5-fold zero-trial CV and tail calibration curves in Appendix~\ref{app:bb_details}, Table~\ref{tab:bb_cv} and Figures~\ref{fig:bb}--\ref{fig:tail_cal}):
+\begin{itemize}[leftmargin=1.5em,itemsep=2pt]
+  \item Real 5-trial cells are sharply U-shaped ($63\%$--$66\%$ sit at $0/5$ or $5/5$; Figure~\ref{fig:hero}B), whereas Binomial IRT over-populates intermediate counts (histogram total variation distance $\text{TVD} = 10\%$--$13\%$).
+  \item On held-out cells, Binomial IRT overestimates \texttt{pass@5} by $+5$ to $+6$\,pp and underestimates 5/5 consistency (\texttt{pass\^{}5}) by $-5$ to $-7$\,pp.
+  \item On strictly disjoint held-out future rollouts ($k_3 \in \{0,1,2,3\}$ predicted from $n_{\text{obs}}=2$), Binomial IRT misses the empirical predictive histogram by $8\%$--$10\%$ TVD.
+\end{itemize}
+
+\paragraph{2. Beta-Binomial as a parsimonious conjugate generative approximation.}
+Building on classical Beta-Binomial overdispersion \citep{skellam1948probability} and concurrent Bayesian overdispersion frameworks for LLM evaluation \citep{buran2026benchmarks,manousaridis2026bayesian,tironi2026fewtrials}, replacing the Binomial likelihood with a \emph{single-scalar Beta-Binomial Rasch model} places a conjugate prior $P_{m,t} \sim \operatorname{Beta}(\alpha_{m,t}, \beta_{m,t})$ around the 1D Rasch mean with $\alpha_{m,t} = p_{m,t}\nu_\rho$, $\beta_{m,t} = (1-p_{m,t})\nu_\rho$, and concentration $\nu_\rho = (1-\rho)/\rho$:
+\begin{equation}
+  \mathbb{P}(k \mid n, p_{m,t}, \rho) = \binom{n}{k} \frac{\operatorname{B}\!\big(k + \alpha_{m,t},\; n - k + \beta_{m,t}\big)}{\operatorname{B}\!\big(\alpha_{m,t},\; \beta_{m,t}\big)}.
+  \label{eq:bb_pmf}
+\end{equation}
+This two-level hierarchy aligns naturally with isolated multi-step agent runs. In the \emph{outer layer}, unmodeled model$\times$task capability fit, multidimensional skills, and task thresholds shift a cell's true pass probability $P_{m,t}$ away from its 1D mean toward the endpoints of $[0,1]$. In the \emph{inner layer}, given that fixed pair and its true $P_{m,t}$, independent rollouts remain stochastic due to early path branching, error compounding, and environment noise. Importantly, \citet{chen2026sharedstate} demonstrate that when repeated attempts share mutable execution state, naive attempt-level \texttt{pass@k} conflates run counts with dependent retries; across all four public archives analyzed here, each rollout executes inside a fresh isolated container or session with zero shared mutable state across trials, while within-run multi-step dependence is absorbed into the binary run outcome. Beta-Binomial overdispersion thus captures exchangeable cell-level heterogeneity across independent runs rather than sequential cross-trial state carryover. It is not uniquely mandated over alternatives such as logit-normal binomial mixtures or finite Beta mixtures, which we benchmark directly in Section~\ref{sec:payoff_lown} and Appendix~\ref{app:bb_details}, but it is the simplest closed-form conjugate member of this two-level family.
+
+\paragraph{3. Parsimony vs.\ complexity, division of labor, and higher-dimensional IRT checks.}
+Across all three exact-$n=5$ benchmarks, fitting a single overdispersion scalar ($\hat{\rho} \approx 0.22$--$0.27$) reduces Binomial Jensen bias by 90\%--99\% (to $\le 0.5$\,pp), lowers strictly held-out $k=3$ predictive TVD to $\approx 0.5\%$, and accounts for $\sim 95\%$ of the out-of-fold log-likelihood gain of tested hierarchical Beta-Binomial extensions ($\operatorname{logit}\rho_{m,t} = a_0 + u_m + v_t$) over Binomial IRT (full CV metrics and extreme-tail calibration curves in Appendix~\ref{app:bb_details}, Table~\ref{tab:bb_cv} and Figures~\ref{fig:bb}--\ref{fig:tail_cal}). Notably, while per-model overdispersion ($\rho_m$) does not reach conservative two-way clustered significance on total log-likelihood ($p = 0.15$--$0.18$ given modest model cohorts $M = 14$--$23$), it cuts aggregate leaderboard MAE on \texttt{SWE-Py} and \texttt{SWE-Multi} by $35\%$--$49\%$ (Table~\ref{tab:bb_cv}). This establishes a practical division of labor: single-scalar global $\rho$ with IRT pooling drives cell-level calibration and targeting, whereas per-model overdispersion $\rho_m$ recovers roughly two-thirds of extreme outlier model contrasts at $n=2$ (Section~\ref{sec:payoff_lown}).
+
+Could the U-shaped overdispersion simply reflect underfitting by a 1D Rasch mean? Cross-validated comparisons against regularized 2PL IRT and 2D/3D multidimensional IRT (MIRT; Appendix~\ref{app:bb_details}, Table~\ref{tab:mirt_check}) reject that explanation: higher-dimensional Binomial IRT absorbs only $6\%$--$10\%$ of out-of-fold overdispersion ($\hat{\rho}_{\text{res}}$ remains $0.23$--$0.29$, leaving $8.5\%$--$12.0\%$ histogram TVD and $4$--$6$\,pp Jensen bias), whereas adding a single Beta-Binomial scalar to 1D Rasch outperforms every Binomial 2PL/MIRT model by $+252$ to $+367$ nats out-of-fold and matches 2D MIRT + Beta-Binomial on $n=2\to 5$ extrapolation without extra latent parameters. As with 1PL Rasch in educational testing, preferring Beta-Binomial reflects parsimony and closed-form $n=2$ conjugacy rather than claiming universal distributional optimality.
+
+\paragraph{What $\rho$ Captures and Separating Model vs.\ Task Volatility.}
+Because $\rho = \operatorname{Corr}(Y_1, Y_2)$ is defined conditional on the 1D Rasch mean, it aggregates three distinct physical sources: unmodeled multidimensional model$\times$task fit (driving $0/5$ vs.\ $5/5$ polarization), model exploration determinism, and task-level unreliability. Notably, larger $\rho$ implies \emph{lower} within-cell trial variance $(1-\rho)p(1-p)$ and diminishing marginal return from repeating the same cell. Hierarchical offsets ($u_m$ vs.\ $v_t$) separate task-led overdispersion on \texttt{TB2} from model-led overdispersion on \texttt{SWE-Py}/\texttt{SWE-Multi}. While $u_m$ transfers across programming languages on average ($r=+0.71$, $n=14$; \texttt{swelike}-only $r=+0.69$), even our headline specialist \texttt{gpt-5.6-sol} flips sign from Python/TypeScript ($\hat{u}_m \approx +0.45$) to Go/Rust/Java ($-0.55$; Appendix~\ref{app:diagnostics}, Figure~\ref{fig:rel_app}B), and cross-harness transfer vanishes into \texttt{mini-swe-agent} ($r=-0.02$). Thus $u_m$ is a \emph{language- and harness-conditioned diagnostic} rather than an immutable base-model constant. For difficulty-free task unreliability, normalizing within-cell variance by total task variance---the intraclass correlation complement \citep{shrout1979intraclass},
+\begin{equation}
+  \operatorname{Flakiness}_j = 1 - \operatorname{ICC}_j = \frac{\frac{1}{M}\sum_{m=1}^M p_{m,j}(1-p_{m,j})}{\bar{p}_j(1-\bar{p}_j)},
+  \label{eq:flakiness}
+\end{equation}
+removes the $r=+0.65$ difficulty artifact of raw mixed-outcome rates (down to $+0.01$) and replicates across \texttt{TB2} harnesses at $83\%$--$99\%$ of matched split-half noise ceilings (full CIs and scatters in Appendix~\ref{app:diagnostics}).
+
+\subsection{Application 1: Recovering Five-Trial Reliability from Two Rollouts (60\% Savings)}
+\label{sec:payoff_lown}
+
+Once $(\hat{\theta}_m, \hat{b}_t, \hat{\rho})$ are fitted solely on $n_{\text{obs}} = 2$ observed trials ($k_2 \in \{0,1,2\}$), plugging these point estimates into the conjugate prior yields a closed-form \emph{Empirical-Bayes posterior} $P_{m,t} \mid k_2 \sim \operatorname{Beta}(\alpha'_{m,t}, \beta'_{m,t})$ with $\alpha'_{m,t} = \hat{\alpha}_{m,t} + k_2$ and $\beta'_{m,t} = \hat{\beta}_{m,t} + (2 - k_2)$. Predicting the remaining $k_{\text{rem}} = k - 2$ unobserved rollouts (for general target $k \ge 3$, empirically validated here for $k \in \{2, 3, 5\}$) requires just two Beta ratios---for $k=5$ ($k_{\text{rem}}=3$):
+\begin{equation}
+  \hat{p}^{\text{any}5}_{\text{post}} =
+  \begin{cases}
+    1, & k_2 \ge 1,\\
+    1 - \dfrac{\operatorname{B}(\alpha'_{m,t},\, \beta'_{m,t} + 3)}{\operatorname{B}(\alpha'_{m,t},\, \beta'_{m,t})}, & k_2 = 0,
+  \end{cases}
+  \qquad
+  \hat{p}^{\text{all}5}_{\text{post}} =
+  \begin{cases}
+    \dfrac{\operatorname{B}(\alpha'_{m,t} + 3,\, \beta'_{m,t})}{\operatorname{B}(\alpha'_{m,t},\, \beta'_{m,t})}, & k_2 = 2,\\
+    0, & k_2 < 2.
+  \end{cases}
+  \label{eq:conj_post}
+\end{equation}
+Because Eq.~\eqref{eq:conj_post} conditions on plug-in point estimates $(\hat{\theta}_m, \hat{b}_t, \hat{\rho})$ without propagating hyperparameter uncertainty, our evaluation below certifies its \emph{point-prediction accuracy} (leaderboard MAE, bias, and cell Brier) rather than plug-in credible interval coverage. For formal leaderboard intervals at $n=2$, \emph{offline task-cluster bootstrap} resamples tasks purely on CPU from the already-collected $n=2$ matrix with zero additional LLM rollouts (7--20\,s CPU per 100 refits, preserving the full 60\% rollout savings), raising empirical pairwise 95\% CI coverage from $75.5\%$--$87.1\%$ under naive plug-in conditional CIs to $93.6\%$--$97.5\%$ under \texttt{IRT BB\_Model\_Post} (Appendix~\ref{app:bb_details}, Table~\ref{tab:cost_ladder_boot}). We evaluate Eq.~\eqref{eq:conj_post} across 15 independent random 2-vs-3 trial splits per benchmark (Table~\ref{tab:lown}) against empirical plug-in, Chen (2021) / Yao (2024) unbiased estimators (undefined for $k=5 > n=2$, evaluated on strictly disjoint held-out $k=2$), Binomial IRT, \texttt{Model-Only BB\_Post} (an independent two-parameter $\operatorname{Beta}(\alpha_m, \beta_m)$ per model with zero task difficulty $b_t$, isolating conjugacy from IRT task pooling), staggered equal-budget imputation, and---in Appendix~\ref{app:bb_details} (Table~\ref{tab:betamix_comp})---marginal and Rasch-anchored $K\in\{2,3\}$ Beta mixtures \citep{tironi2026fewtrials} plus Gauss-Hermite Logit-Normal IRT.
+
+\begin{table}[t]
+  \centering
+  \scriptsize
+  \setlength{\tabcolsep}{2.8pt}
+  \caption{\textbf{Application 1---60\% compute savings from $n_{\text{obs}}=2$ rollouts (15 random 2-vs-3 splits across 3 benchmarks).}
+  \emph{Left:} Full-5 recovery (Chen 2021 undefined). \emph{Right:} Strictly disjoint held-out $k=2$ on the 3 untouched trials (held-out $k=3$ in Appendix~\ref{app:bb_details}, Table~\ref{tab:heldout3}). Bias in pp; \texttt{IRT BB\_Post} cuts Full-5 MAE by 69\%--74\% vs.\ plug-in, cuts Chen's held-out Brier by 37\%--44\%, and beats \texttt{Model-Only BB\_Post} on all 18 cell Brier scores ($-12\%$ to $-26\%$).}
+  \label{tab:lown}
+  \resizebox{\textwidth}{!}{%
+  \begin{tabular}{@{}llrrrrrr|rrrrrr@{}}
+    \toprule
+    & & \multicolumn{6}{c|}{\textbf{Target 1: Full-5 Recovery from $n=2$ (Chen 2021 undefined)}} & \multicolumn{6}{c}{\textbf{Target 2: Strictly Held-Out $k=2$ (disjoint 3 trials)}} \\
+    \textbf{Bench} & \textbf{Method ($n=2$)} & \textbf{Bias \texttt{@5}} & \textbf{Bias \texttt{\^{}5}} & \textbf{MAE \texttt{@5}} & \textbf{MAE \texttt{\^{}5}} & \textbf{Brier \texttt{@5}} & \textbf{Brier \texttt{\^{}5}} & \textbf{Bias \texttt{@2}} & \textbf{Bias \texttt{\^{}2}} & \textbf{MAE \texttt{@2}} & \textbf{MAE \texttt{\^{}2}} & \textbf{Brier \texttt{@2}} & \textbf{Brier \texttt{\^{}2}} \\
+    \midrule
+    \multirow{5}{*}{\shortstack[l]{\textbf{TB2}\\($N=2{,}660$)}}
+      & \texttt{Plug-in / Chen}$^*$ & $-9.78$ & $+9.33$ & .0978 & .0921 & .0926 & .0880 & $-0.13$ & $-0.17$ & .0285 & .0271 & .1139 & .1100 \\
+      & \texttt{Binomial IRT}       & $+5.62$ & $-4.68$ & .0583 & .0494 & .1016 & .0886 & $+2.40$ & $-2.69$ & .0340 & .0325 & .0777 & .0750 \\
+      & \texttt{Model-Only BB\_Post}& $+0.97$ & $+0.83$ & .0354 & .0302 & .0779 & .0595 & $-0.13$ & $-0.17$ & .0285 & .0271 & .0862 & .0743 \\
+      & \texttt{IRT BB\_Prior}      & $+0.32$ & $+0.01$ & .0290 & .0256 & .0945 & .0830 & $+0.05$ & $-0.26$ & .0260 & .0235 & .0768 & .0734 \\
+      & \texttt{IRT BB\_Post}       & \textbf{+0.10} & \textbf{+0.02} & \textbf{.0249} & \textbf{.0239} & \textbf{.0573} & \textbf{.0502} & \textbf{$-$0.00} & \textbf{$-$0.24} & \textbf{.0259} & \textbf{.0230} & \textbf{.0655} & \textbf{.0618} \\
+    \midrule
+    \multirow{5}{*}{\shortstack[l]{\textbf{SWE-Py}\\($N=2{,}181$)}}
+      & \texttt{Plug-in / Chen}$^*$ & $-8.84$ & $+9.78$ & .0885 & .0978 & .0834 & .0929 & $-0.16$ & $+0.01$ & .0250 & .0278 & .1016 & .1148 \\
+      & \texttt{Binomial IRT}       & $+5.79$ & $-7.00$ & .0587 & .0728 & .1084 & .1093 & $+3.10$ & $-3.25$ & .0371 & .0395 & .0847 & .0828 \\
+      & \texttt{Model-Only BB\_Post}& $+0.42$ & $+0.90$ & .0281 & \textbf{.0292} & .0673 & .0702 & $-0.16$ & $+0.01$ & .0250 & .0278 & .0769 & .0806 \\
+      & \texttt{IRT BB\_Prior}      & $-0.01$ & $+0.13$ & .0365 & .0376 & .0993 & .0993 & $+0.03$ & $-0.11$ & .0263 & .0283 & .0822 & .0813 \\
+      & \texttt{IRT BB\_Post}       & \textbf{+0.01} & \textbf{+0.46} & \textbf{.0275} & .0296 & \textbf{.0570} & \textbf{.0589} & \textbf{$-$0.04} & \textbf{$-$0.07} & \textbf{.0247} & \textbf{.0271} & \textbf{.0642} & \textbf{.0664} \\
+    \midrule
+    \multirow{5}{*}{\shortstack[l]{\textbf{SWE-Multi}\\($N=1{,}554$)}}
+      & \texttt{Plug-in / Chen}$^*$ & $-9.31$ & $+9.94$ & .0931 & .0994 & .0875 & .0938 & $+0.16$ & $-0.11$ & \textbf{.0269} & .0287 & .1106 & .1199 \\
+      & \texttt{Binomial IRT}       & $+5.26$ & $-6.19$ & .0541 & .0654 & .1006 & .1051 & $+2.71$ & $-2.65$ & .0374 & .0359 & .0843 & .0912 \\
+      & \texttt{Model-Only BB\_Post}& $+1.47$ & $+0.23$ & .0324 & \textbf{.0281} & .0712 & .0683 & $+0.16$ & $-0.11$ & \textbf{.0269} & .0287 & .0838 & .0843 \\
+      & \texttt{IRT BB\_Prior}      & $+0.56$ & $-0.59$ & .0318 & .0362 & .0947 & .0972 & $+0.29$ & $-0.10$ & .0300 & .0272 & .0829 & .0896 \\
+      & \texttt{IRT BB\_Post}       & \textbf{+0.54} & \textbf{$-$0.45} & \textbf{.0269} & .0300 & \textbf{.0588} & \textbf{.0578} & $+0.24$ & \textbf{$-$0.10} & .0291 & \textbf{.0268} & \textbf{.0694} & \textbf{.0745} \\
+    \bottomrule
+  \end{tabular}}
+  \vspace{2pt}
+  {\raggedright \scriptsize $^*$Row~1 uses Empirical Plug-in ($1-(1-\hat{p})^5$, $\hat{p}^5$) on Target~1 and exact Chen (2021) / Yao (2024) unbiased estimators on Target~2. \par}
+\end{table}
+
+\paragraph{Division of Labor (Beta-Binomial vs.\ IRT) and Outlier-Model Shrinkage.}
+Table~\ref{tab:lown} exposes a clear methodological division of labor. For \emph{aggregate leaderboard averages}, most of the gain comes from Beta-Binomial conjugate shrinkage itself: \texttt{Model-Only BB\_Post} (an independent $\operatorname{Beta}(\alpha_m,\beta_m)$ per model with zero IRT, viable even at $M=1$) nearly matches or slightly edges \texttt{IRT BB\_Post} on \texttt{SWE-Py}/\texttt{SWE-Multi} 5/5 consistency MAE ($.0292$ vs.\ $.0296$; $.0281$ vs.\ $.0300$). Where IRT is irreplaceable is \emph{cell-level reliability prediction}, where \texttt{IRT BB\_Post} cuts cell Brier by 12\%--26\% across all 18 comparisons by pooling task difficulty $b_t$ to locate which specific tasks are unstable. Equally important, sharing a single global $\rho$ shrinks outlier-variance models toward the benchmark average: across 30 random $n=2$ splits on \texttt{SWE-Py}, single-scalar \texttt{IRT BB\_Post} compresses the $+13.7$\,pp \texttt{gpt-5.6-sol} minus \texttt{glm-5.2} \texttt{pass\^{}5} gap to $+3.5$\,pp ($90\%$ correct sign). Allowing per-model overdispersion ($\rho_m$) recovers $+8.9$\,pp (\texttt{IRT BB\_Model\_Post}, roughly two-thirds of the extreme contrast with $100\%$ correct sign), while \texttt{Model-Only BB\_Post} recovers $+12.5$\,pp ($100\%$ correct sign) at higher cell-level Brier (Appendix~\ref{app:bb_details}, Table~\ref{tab:headline_n2}). Evaluators targeting aggregate model contrasts at $n=2$ should therefore pair Beta-Binomial shrinkage with per-model overdispersion, while retaining IRT task pooling for cell-level targeting.
+
+\paragraph{Comparison Against Beta Mixtures \citep{tironi2026fewtrials} and Logit-Normal IRT.}
+A natural question is whether replacing our single Beta prior with a $K$-component Beta mixture \citep{tironi2026fewtrials} or a Logit-Normal latent layer improves $n=2\to 5$ extrapolation or 5-fold calibration (full head-to-head comparison with parameter counts and runtimes in Appendix~\ref{app:bb_details}, Table~\ref{tab:betamix_comp}):
+(1) \emph{Marginal $K\in\{2,3\}$ Beta mixtures at $n=2$ vs.\ $n=5$:} For a single model observed at $n_{\text{obs}}=2$, the empirical count histogram $k_2\in\{0,1,2\}$ carries only two degrees of freedom $(\mathbb{E}[P], \mathbb{E}[P^2])$, which a single Beta ($K=1$) already saturates. Extra marginal components ($K=2$ with $5M$ parameters; $K=3$ with $8M$) are statistically unidentifiable from $n=2$ alone: they match $K=1$ almost identically on Full-5 recovery, held-out $k=3$, held-out $k=2$, and headline gap recovery ($+12.3$/$+12.2$ vs.\ $+12.5$\,pp) while running $30\times$--$100\times$ slower, and still forfeit $15\%$--$26\%$ cell Brier and $0.08$--$0.12$ nats/cell held-out $k=3$ LL relative to \texttt{IRT BB\_Post} for lack of task difficulty $b_t$. At $n=5$ zero-trial CV, per-model $K=2, 3$ mixtures honestly achieve the tightest marginal per-model histogram fit (TVD $0.44\%$--$1.13\%$, leaderboard MAE $0.12$--$0.47$\,pp), but overfit cell-level OOF LL ($-625$ to $-1{,}202$ nats behind \texttt{Single\_BB\_IRT\_Global}, worse than even $K=1$) and double cell Brier because they cannot separate easy from hard tasks.
+(2) \emph{Rasch-anchored Beta mixtures and Logit-Normal IRT:} Adding mixture components around the 1D Rasch mean either collapses to single-Beta IRT at $n=2$ (\texttt{Scale\_K2}) or mildly overfits held-out $k=3$ LL and Brier (\texttt{LocScale\_K2/K3}), and at $n=5$ trails structured single-Beta IRT (\texttt{BB\_Task} on \texttt{TB2}, \texttt{BB\_Model} on \texttt{SWE-Py}/\texttt{SWE-Multi}) at $7\times$--$20\times$ higher runtime. Gauss-Hermite \texttt{LogitNormal\_IRT} closely ties \texttt{Single\_BB\_IRT\_Global} (trailing on \texttt{TB2} and \texttt{SWE-Multi} by $14$--$18$ nats OOF LL, edging \texttt{SWE-Py} by $+10.9$ nats) at $5\times$--$9\times$ slower runtime without closed-form conjugacy.
+
+\paragraph{Operating Boundaries (Full Tables in Appendix~\ref{app:bb_details}).}
+Four stress tests map exact deployment boundaries:
+(1) \emph{Cost--accuracy ladder ($n\in\{2,3,4,5\}$, Table~\ref{tab:cost_ladder_boot}A):} Across 40\%/60\%/80\%/100\% uniform rollout budgets (15 splits), structured \texttt{BB\_Post} MAE falls smoothly from $2.34$--$2.69$\,pp ($n=2$) to $1.42$--$1.89$\,pp ($n=3$) and $0.94$--$1.19$\,pp ($n=4$, reaching $0.00$\,pp at $n=5$, whereas naive plug-in retains $3.6$--$4.1$\,pp Jensen bias even at $n=5$); adaptive retesting at $n_{\text{avg}}=2.9$ (58\% compute; Section~\ref{sec:payoff_adaptive}) already outperforms uniform $n=3$ (60\% compute).
+(2) \emph{Equal-budget 40\% allocation (30 splits):} Running $100\%$ of tasks at $n=2$ (\texttt{IRT BB\_Post}) outperforms both \emph{shared} 40\%-task $n=5$ empirical subsampling ($-35\%$ to $-49\%$ \texttt{pass@5} MAE) and a \emph{staggered} 40\%-cell $n=5$ design where each model runs a different random 40\% of tasks and our zero-trial \texttt{IRT BB\_Prior} imputes the remaining 60\%, improving on all 18 benchmark-by-metric comparisons ($-5\%$ to $-14\%$ MAE, $-9\%$ to $-22\%$ cell Brier) because observing $k_2$ on every cell directly updates idiosyncratic model$\times$task residuals.
+(3) \emph{Cohort size $M$:} $M \ge 5$ suffices for \texttt{IRT BB\_Post} to beat both plug-in and Binomial IRT; below $M=5$, task-difficulty overfitting shrinks $\hat{\rho}$, and evaluators can fall back to \texttt{Model-Only BB\_Post} (viable at $M=1$) for aggregate averages.
+(4) \emph{Config-selection sensitivity:} All three headline models in Section~\ref{sec:intro} (plus \texttt{claude-opus-5} in Table~\ref{tab:um_cis}) have exactly one configuration in \texttt{SWE-Py}; replacing the only 4 multi-config models (of 23) with their worst/alternative configs, or restricting strictly to single-config models (19 on \texttt{SWE-Py}; 13 \texttt{swelike}-only on \texttt{SWE-Multi}), leaves $\hat{\rho}$ and MAE invariant (Table~\ref{tab:cfg_sens}).
+
+\subsection{Application 2: Posterior-Guided Adaptive Retesting (Archive Completion vs.\ Future Deployment)}
+\label{sec:payoff_adaptive}
+
+Because Beta-Binomial conjugacy delivers an accurate cell posterior after $n=2$ (held-out $k=3$ predictive TVD $\approx 0.5\%$ vs.\ Binomial $8\%$--$10\%$), we test an experimental-design question: \emph{if an evaluator can upgrade $q\%$ of cells from $n=2$ to $n=5$ (average rollouts $n_{\text{avg}} = 2 + 3q$), which cells should be retested?}
+
+Two intuitive rules immediately suggest themselves---retesting globally flaky tasks (highest $1-\text{ICC}_t$ estimated from $n=2$) or retesting all split $1/2$ cells ($k_2 = 1$). We evaluate both rules across three complementary validations: (1) \emph{Full-5 archive completion} ($k_5 = k_2 + k_3$, real $n=5$ benchmarks across 15 splits; Figure~\ref{fig:m24_m25}A--B, Table~\ref{tab:m24_full}); (2) \emph{100\% real-data strictly disjoint future-$k=2$ rollouts} (observing $\{1,2\}$, upgrading $q=30\%$ of cells by one real rollout $\{3\}$, and evaluating on completely untouched real future-$k=2$ rollouts $\{4,5\}$ across 30 permutations; Table~\ref{tab:real_disjoint_fut2}); and (3) \emph{strictly independent future-$k=5$ deployment via simulation} under both calibrated Beta-Binomial matrices and misspecified non-Beta DGPs (Logit-Normal mixtures and nonparametric 3-component discrete mixtures; Figure~\ref{fig:m24_m25}C, Table~\ref{tab:future5}):
+\begin{itemize}[leftmargin=1.5em,itemsep=2pt]
+  \item \textbf{Retesting globally flaky tasks ($1-\text{ICC}$) loses to equal-budget random allocation on every metric} across all three validations.
+  \item \textbf{Retesting $1/2$ split cells ($k_2 = 1$) loses to random on five-trial reliability (\texttt{pass@5}/\texttt{pass\^{}5}) under both archive completion and independent future-5 targets---even under non-Beta DGPs.} Under Full-5 completion, once $k_2 = 1$, realized Full-5 \texttt{pass@5} ($=1$) and \texttt{pass\^{}5} ($=0$) are already locked. Under strictly independent future-5 deployment (zero trial overlap), \texttt{Naive Split} still underperforms random by $+2.1\%$ latent MSE on calibrated Beta-Binomial matrices, $+0.8\%$ to $+1.2\%$ on misspecified Logit-Normal mixtures, and $+5.2\%$ to $+6.0\%$ on nonparametric mixtures (Table~\ref{tab:future5}): around $P \approx 0.5$, both $1-(1-P)^5 \approx 0.97$ and $P^5 \approx 0.03$ sit near flat plateaus, whereas the steepest future reliability uncertainty lies at prior-surprising $0/2$ failures and fragile $2/2$ passes ($P \approx 0.25$ and $0.75$). (For shorter future horizons $k=2$, $P^2$ retains steeper slope near $P=0.5$, so \texttt{Naive Split} beats random on two of three real benchmarks yet still trails posterior-guided selection by $19$--$29$\,pp of achievable gain; Table~\ref{tab:real_disjoint_fut2}.)
+  \item \textbf{Posterior-guided Beta-Binomial retesting outperforms random and both naive heuristics across all three validations.} For Full-5 completion, define $u_{\text{rel}} = \hat{p}^{\text{any}5}_{\text{post}}(1-\hat{p}^{\text{any}5}_{\text{post}}) + \hat{p}^{\text{all}5}_{\text{post}}(1-\hat{p}^{\text{all}5}_{\text{post}})$ and $u_{\text{mean}} = \operatorname{Var}(P_{m,t}\mid k_2)$. Ranking by max-normalized $u_{\text{rel}}/\max u_{\text{rel}} + u_{\text{mean}}/\max u_{\text{mean}}$ (\texttt{BB\_Joint\_Uncert}) at $q=30\%$ ($n_{\text{avg}} = 2.9$, $42\%$ lower compute than $n=5$) cuts \texttt{pass@5}/\texttt{pass\^{}5} cell Brier by 35\%--54\% vs.\ random, lowers Full-5 leaderboard MAE to 1.1--1.7\,pp, and beats both random and split-only retesting on \texttt{pass@1} MSE across all three benchmarks (Table~\ref{tab:m24_full}). On 100\% real disjoint future $\{4,5\}$ rollouts ($q=30\%$, $n_{\text{avg}}=2.3$), exact one-step expected variance reduction (\texttt{BB\_FutureRel2}) captures 51\%--74\% of the full-$n=3$ reliability Brier gain (winning 93\%--100\% of splits over random, paired $t = -7.0$ to $-15.2$) while also beating \texttt{Naive Split} on both future reliability Brier and future \texttt{pass@1} MSE across all three benchmarks (Table~\ref{tab:real_disjoint_fut2}). Finally, for independent future-5 deployment, exact future variance (\texttt{BB\_FutureRel} / \texttt{BB\_Joint\_Future}) maintains its advantage not only on calibrated Beta-Binomial data ($-4.6\%$ to $-4.7\%$ latent MSE) but also under misspecified Logit-Normal ($-1.9\%$ to $-2.6\%$) and nonparametric discrete mixtures ($-4.4\%$ to $-12.7\%$; Table~\ref{tab:future5}).
+\end{itemize}
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\textwidth]{figures/fig_tmlr_adaptive.pdf}
+  \caption{\textbf{Application 2---Posterior-guided adaptive retesting under both archive completion and independent future-5 deployment.}
+  \textbf{(A)} Real \texttt{TB2} Full-5 completion reliability Brier ($n_{\text{avg}} = 2 + 3q$): both naive heuristics---\texttt{Naive Split ($k_2=1$)} and \texttt{Flaky Tasks ($1-\text{ICC}$)}---perform worse than random, whereas \texttt{BB\_Joint\_Uncert} cuts Brier by $-48\%$ at $n=2.9$ ($-42\%$ compute vs.\ $n=5$).
+  \textbf{(B)} Simultaneously, \texttt{BB\_Joint\_Uncert} beats both random and \texttt{Naive Split} on \texttt{pass@1} cell MSE across all three benchmarks.
+  \textbf{(C)} On strictly independent future-5 deployment (calibrated simulations matching \texttt{TB2} and \texttt{SWE-Py}, $q=30\%$), \texttt{Naive Split} still loses to random ($+2.1\%$ latent MSE) while exact posterior variance (\texttt{BB\_FutureRel}) cuts latent MSE by $-4.6\%$ to $-4.7\%$.}
+  \label{fig:m24_m25}
+\end{figure}
+
+\paragraph{Operational Corollary: Count-Matrix Null Calibration (Full Results in Appendix~\ref{app:m24_m25}).}
+As a direct corollary of Section~\ref{sec:three_whys}'s U-shaped overdispersion, using a misspecified Binomial null to audit telemetry-free $(k,n)$ count matrices triggers 100\% false alarms on clean benchmark sub-archives and $4\times$--$6\times$ inflated clean-cell FPR at nominal $p<0.01$. Replacing it with a Beta-Binomial reference band calibrates clean-archive FPR to $\sim 1\%$ under injected duplication/noise regimes and lifts 5\%-flip cell precision by $+29$--$35$\,pp (trading raw recall from $66\%$--$76\%$ down to $40\%$--$58\%$), though localized real duplicates (\texttt{TB2} $\hat{\rho}: 0.22 \to 0.26$) remain within the global reference band---underscoring that statistical count checks complement rather than replace Section~\ref{sec:hygiene}'s physical deduplication (Appendix~\ref{app:m24_m25}, Table~\ref{tab:m25_full}).
+
+% =============================================================================
+\section{Leaderboard Redesign, Related Work, Limitations, and Conclusion}
+\label{sec:standards}
+% =============================================================================
+
+\paragraph{Minimal Distribution Leaderboard Card and Reporting Standards.}
+Moving from points to distributions does not require abandoning concise leaderboards. Table~\ref{tab:leaderboard_redesign} illustrates a \emph{Minimal Distribution Leaderboard Card} on our real \texttt{SWE-Py} models: replacing one scalar column with three endpoints (\texttt{pass@1}, \texttt{pass\^{}5}, \texttt{pass@5}), the spread $\texttt{@5}-\texttt{\^{}5}$, and a hygiene status badge makes deployment trade-offs immediately legible. Moreover, because Beta-Binomial posteriors admit closed-form risk-averse expectations $\mathbb{E}[P_{m,t}^\gamma] = \operatorname{B}(\alpha'_{m,t}+\gamma, \beta'_{m,t})/\operatorname{B}(\alpha'_{m,t}, \beta'_{m,t})$ (interpolating continuously from $\gamma=1$ for \texttt{pass@1} to $\gamma=5$ for \texttt{pass\^{}5}), frontends can compute deployment-specific rankings directly from a low-cost $n=2$ archive. In practice, we recommend four minimal standards (implemented in \codepath{agent_reliability_audit.py}, which pairs the four diagnostic audit gates with $n=2\to k$ distribution-card extrapolation, $M<5$ model-only fallback, offline task-cluster bootstrap 95\% CIs, and adaptive retest queue export; Appendix~\ref{app:forensics}): (1) preserve raw per-rollout outcomes and physically deduplicate on telemetry keys; (2) key leaderboards by \texttt{(model, harness)} with connected bridge runs so Eq.~\eqref{eq:flip_identity} reports RMS shifts alongside means; (3) report \texttt{pass\^{}k} and \texttt{pass@k} alongside \texttt{pass@1}, using $n=2$ Conjugate Beta-Binomial IRT (or $n_{\text{avg}}\approx 2.9$ adaptive retesting) when $n=5$ is cost-prohibitive; and (4) report $\hat{\rho}$ and task $1-\text{ICC}$ alongside headline scores.
+
+\begin{table}[t]
+  \centering
+  \scriptsize
+  \setlength{\tabcolsep}{5pt}
+  \caption{\textbf{Concrete leaderboard redesign: from a single point score to a Minimal Distribution Card} (real \texttt{SWE-Py} models on \texttt{swelike-py}, $T=95$ common exact-$n=5$ tasks). A single \texttt{pass@1} column treats \texttt{gpt-5.6-sol} and \texttt{glm-5.2} as tied ($\Delta=-0.6$\,pp, 95\% CI $[-6.5,+5.3]$); adding two distribution endpoints separates unattended reliability (\texttt{pass\^{}5}, $+13.7$\,pp $[+6.3,+22.1]$, exact McNemar $p=0.0024$) from best-of-$N$ exploration (\texttt{pass@5}, $-15.8$\,pp $[-24.2,-7.4]$, $p=0.0007$; $99.92\%$ paired bootstrap reversal)---estimable at 60\% lower compute via $n=2$ Beta-Binomial posteriors (using per-model overdispersion $\rho_m$ to recover roughly two-thirds of the extreme outlier contrast, or model-only Beta for aggregate contrasts; Table~\ref{tab:headline_n2}).}
+  \label{tab:leaderboard_redesign}
+  \begin{tabular}{@{}lrrrrl@{}}
+    \toprule
+    \textbf{Model (\texttt{swelike-py})} & \textbf{\texttt{pass@1} (Mean)} & \textbf{\texttt{pass\^{}5} (Floor)} & \textbf{\texttt{pass@5} (Ceiling)} & \textbf{Spread (\texttt{@5$-$\^{}5})} & \textbf{Hygiene Status} \\
+    \midrule
+    \texttt{gpt-5.6-sol} & 55.8\% & \textbf{48.4\%} & 61.1\%          & \textbf{12.6\,pp} (Deterministic) & Pass (phys.\ dedup, $n=5$) \\
+    \texttt{glm-5.2}     & 56.4\% & 34.7\%          & \textbf{76.8\%} & 42.1\,pp (High-variance)          & Pass (phys.\ dedup, $n=5$) \\
+    \texttt{minimax-m3}  & 50.7\% & 25.3\%          & 73.7\%          & 48.4\,pp (Volatile)               & Pass (phys.\ dedup, $n=5$) \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\paragraph{Related Work.}
+\emph{Evaluation auditing and benchmark hygiene.} Top-down infrastructure initiatives---including \texttt{BetterBench} \citep{reuel2024betterbench}, \texttt{Every Eval Ever} \citep{batzner2026eee}, and \texttt{Holistic Agent Leaderboard} \citep{kapoor2025hal}---standardize benchmark documentation and unified result schemas, while multi-trial agent benchmarks span software engineering, CLI workflows, web search, and interactive APIs: SWE-bench \citep{jimenez2024swebench}, AppWorld \citep{trivedi2024appworld}, LiveBench \citep{white2024livebench}, SWE-rebench \citep{badertdinov2025swerebench}, $\tau^2$-Bench \citep{barres2025tau2}, BrowseComp-Plus \citep{chen2025browsecompplus}, Terminal-Bench \citep{merrill2026terminalbench}, and Exgentic \citep{bandel2026exgentic}, paired with harnesses such as SWE-agent \citep{yang2024sweagent} and OpenHands \citep{wang2025openhands}. Our Section~\ref{sec:hygiene} and Appendix~\ref{app:forensics} complement top-down schemas with bottom-up log forensics across 89,508 raw trajectories, uncovering nine source-pinned silent defects (e.g., 4,952 legacy/UUID double-ingested \texttt{TB2} trials and $15.13\times$ \texttt{EEE} snapshot bloat) and shipping an executable audit-and-estimation CLI.
+
+\emph{Multi-trial randomness, shared state, and sequential reliability.} Standard summary estimators include unbiased \texttt{pass@k} \citep{chen2021evaluating} and \texttt{pass\^{}k} \citep{yao2024taubench}. Recent analyses document intrinsic randomness in agentic evaluations \citep{bjarnason2026randomness}, prove that shared mutable state across retries invalidates attempt-level \texttt{pass@k} unless isolated runs are counted \citep{chen2026sharedstate}, and model within-run trajectory reliability via absorbing Markov chains \citep{trantruong2026markov}. Our work complements these studies at the cross-harness and run-count levels: on container-isolated multi-run archives, we contribute an A/A-calibrated second-moment decomposition separating rollout randomness from 18--23\,pp RMS bundled cross-harness shifts that cancel in leaderboard averages, and a black-box run-level model requiring no step-state Markov discretization.
+
+\emph{IRT, Beta-Binomial overdispersion, and low-budget extrapolation.} Statistical evaluation methods include task-clustered SEs \citep{miller2024adding}, classical IRT subsampling (\texttt{tinyBenchmarks}; \citealt{polo2024tinybenchmarks}; \citealt{rasch1960probabilistic}), and single-attempt Bayesian accuracy (\texttt{Bayes@N}, rank-equivalent to \texttt{pass@1} under uniform priors; \citealt{hariri2025dontpassk}). Most closely related are four concurrent 2026 statistical frameworks: \citet{buran2026benchmarks} model benchmarks as random variables with Beta-Binomial overdispersion, \citet{manousaridis2026bayesian} characterize LLM performance via a Bayesian lens, \citet{tironi2026fewtrials} fit marginal Beta mixtures for few-trial multi-metric estimation, and \citet{bulut2026scaffold} apply cross-classified Binomial-link explanatory IRT to \texttt{SWE-bench Verified} and \texttt{TB2} (partitioning latent non-task variance into $81\%$--$88\%$ model, $8\%$--$14\%$ scaffold, and $4\%$--$5\%$ pairing; our \texttt{Exgentic v2} \texttt{SWE-bench} $1.5\%$ measures total probability-scale variance---$39.9\%$ of non-task variance---across four harnesses, and our cross-harness pooling and transfer ablation in Tables~\ref{tab:cross_harness_transfer} and \ref{tab:cross_harness_pool} shows that an additive scaffold offset $\gamma_s$ cannot preserve cell-level reliability or uncontaminated $\hat{\rho}$ across \texttt{TB2} harnesses). Rather than claiming distributional novelty over this literature, our distinct delta is uniting IRT task pooling with conjugate Beta-Binomial overdispersion across cleaned multi-trial agent archives---showing empirically (Table~\ref{tab:betamix_comp}) that IRT-coupled single-Beta models outperform marginal $K\in\{2,3\}$ Beta mixtures on cell-level prediction and $n=2$ identifiability---and operationalizing the posterior into $n=2\to 5$ extrapolation, adaptive retesting, a distribution leaderboard card, and an automated audit CLI.
+
+\paragraph{Limitations.}
+First, our study operates at zero API cost on public observational archives; controlled live-API experiments isolating prompt/tool/endpoint confounders inside bundled harness shifts remain future work. Second, shared model clusters in Table~\ref{tab:flip} ($M=9$--$13$) and \texttt{Exgentic v2} ($M=2$--$5$) are modest, so cluster-robust inference carries finite-sample uncertainty and cross-domain comparisons reflect task composition as well as domain. Third, while Appendix~\ref{app:bb_details} verifies that U-shaped overdispersion persists under 2PL/MIRT (Table~\ref{tab:mirt_check}) and benchmarks Beta mixtures and logit-normal alternatives (Table~\ref{tab:betamix_comp}), and Appendix~\ref{app:m24_m25} (Table~\ref{tab:future5}) tests misspecified non-Beta DGPs, Eq.~\eqref{eq:conj_post} uses plug-in Empirical-Bayes point estimates without full Bayesian hyperparameter propagation; our validation therefore certifies point-prediction accuracy rather than plug-in credible interval coverage, whereas formal leaderboard intervals should use offline task-cluster bootstrap on the already-collected $n=2$ matrix (zero extra LLM rollouts; Table~\ref{tab:cost_ladder_boot}B). Fourth, our exchangeable Bernoulli-given-$P_{m,t}$ hierarchy relies on container-isolated independent runs rather than shared-state retry loops \citep{chen2026sharedstate} or explicit within-run step-state dynamics \citep{trantruong2026markov}. Finally, real-archive multiplicity is capped at $n=5$ (allowing exact real Full-5 completion and real disjoint future-$k=2$ validation), so independent future-5 deployment relies on calibrated and misspecified simulations and Appendix~\ref{app:m24_m25}'s count-matrix check evaluates benchmark-derived sub-archives.
+
+\paragraph{Data, Code Availability, and Reproducibility.}
+All archives were snapshotted on December 11--13, 2026 from exact upstream repositories: \texttt{Terminal-Bench 2.0} (\codepath{yoonholee/terminalbench-trajectories}, \codepath{harborframework/terminal-bench-2-leaderboard}), \texttt{SWE-rebench} (\codepath{nebius/SWE-rebench-leaderboard-trajectories}, splits \texttt{python\_spring2026} and \texttt{multilingual\_2026\_07}), \texttt{Exgentic v2} (\codepath{Exgentic/agent-llm-traces-v2}), \texttt{SWE-Verified 500} (\codepath{github.com/SWE-bench/experiments}), and \texttt{Every Eval Ever} (\codepath{evaleval/EEE_datastore}). Source confirmations target pinned commits \codepath{evaleval/every_eval_ever@8ac62fb} and \codepath{meridianlabs-ai/inspect_scout@4ca60fb2}. A self-contained reproduction package---including the standalone audit-and-estimation CLI (\codepath{agent_reliability_audit.py}), all experiment and figure-generation scripts, JSON summary artifacts, and an automated verification suite (\codepath{verify_release.py})---accompanies this submission as supplementary material.% Insert public GitHub URL upon pushing paper1_release/ (e.g., https://github.com/Runaway36/agent-reliability-distributions)
+
+\paragraph{Conclusion.}
+Multi-step agent evaluation measures a distribution, not a point. Across 84,556 physically deduplicated public trajectories, we separated within-cell Bernoulli randomness from $18$--$23$\,pp RMS bundled cross-harness shifts that cancel in leaderboard averages and showed that conditional on 1D Rasch means, real multi-trial outcomes are sharply U-shaped rather than Binomial. Restoring a conjugate Beta-Binomial overdispersion layer reduces Binomial Jensen miscalibration by $90\%$--$99\%$, cuts five-trial evaluation cost by $60\%$ from $n=2$ rollouts (with per-model overdispersion $\rho_m$ recovering roughly two-thirds of extreme outlier contrasts and IRT task pooling driving cell-level accuracy), and guides adaptive retesting past naive heuristics under both archive completion and independent future deployment.
+
+\bibliography{references_v2}
+\bibliographystyle{tmlr}
+
+% =============================================================================
+\clearpage
+\appendix
+\section{Upstream Data-Hygiene Forensics, \texorpdfstring{\texttt{EEE}}{EEE} Snapshot Audit, and Standalone CLI}
+\label{app:forensics}
+% =============================================================================
+
+This appendix documents nine silent ``green-light'' defects across public archives and converters (Table~\ref{tab:forensics_9}), pinned source confirmations, \texttt{EEE} \texttt{.max()} inflation (Table~\ref{tab:eee_snap}, Figure~\ref{fig:invariants}), and unit-test verification of the four diagnostic gates in \codepath{agent_reliability_audit.py} (Table~\ref{tab:cli_val}; its $n=2\to k$ extrapolation, $M<5$ fallback, bootstrap CIs, and retest queue are verified by \codepath{verify_release.py}). Notice these silent defects span \emph{multiple distortion directions}---variance collapse, upward inflation, and downward drops.
+
+\begin{table}[ht]
+  \centering
+  \scriptsize
+  \setlength{\tabcolsep}{3.5pt}
+  \caption{\textbf{Nine silent ``green-light'' upstream defects audited across public logs and evaluation pipelines.} Grouped by observed distortion type (variance/state collapse, upward score inflation, and downward parsing/coercion drops); all nine execute silently without raising errors.}
+  \label{tab:forensics_9}
+  \resizebox{\textwidth}{!}{%
+  \begin{tabular}{@{}p{2.5cm}p{4.3cm}p{4.1cm}p{4.2cm}@{}}
+    \toprule
+    \textbf{Distortion Type} & \textbf{Log-Level Signal} & \textbf{Confirmed Root Cause (Code / Archive)} & \textbf{Practical Effect on Metrics} \\
+    \midrule
+    \multirow{5}{2.5cm}{\textbf{Variance / State Collapse}}
+      & $n=5 \to 10/12$; identical \texttt{trial\_name} \& telemetry & \texttt{TB2}: 4,952 legacy/UUID double-ingested rows ($52{,}104 \to 47{,}152$) & Inflates $n$ (Fig.~\ref{fig:invariants}A, Table~\ref{tab:tb2_dedup_sens}); pushes $\hat{\rho}$ up ($+0.033$) \\
+      & Non-binary floats with $\hat{v}_{m,t}\equiv 0$ & \texttt{every\_eval\_ever} (\texttt{8ac62fb}): epoch-mean overwrite & Zeroes within-task trial variance \\
+      & \texttt{num\_samples} $= T\times K > T$ & \texttt{every\_eval\_ever} (\texttt{8ac62fb}): \texttt{terminal\_bench} adapter & Shrinks SEs by $\sqrt{K}$ (pseudo-replication) \\
+      & Zero \texttt{ToolEvent}s; missing Harbor scores & \texttt{inspect\_scout} (\texttt{4ca60fb2}): ATIF mapper \& whitelist & Erases tool trajectories; drops outcomes \\
+      & Cross-harness verbosity inversion ($r = -0.78$) & \texttt{TB2}: visible-text vs.\ unlogged reasoning tokens (diagnostic heuristic) & Inverts visible per-turn effort comparisons \\
+    \midrule
+    \multirow{2}{2.5cm}{\textbf{Upward / Asymmetric Bias}}
+      & $15.13\times$ bloat; \texttt{.max()} shifts $19.3\%$ cells & \texttt{EEE} (13 archives): $1{,}178{,}889 \to 77{,}924$ latest rows & Inflates scores up to $+0.384$ (Fig.~\ref{fig:invariants}B); fake MSE gain \\
+      & 15-task asymmetric spike; $93.6\%$ crash & \texttt{SWE-Py}: 15 enriched prompts + crashed \texttt{deepseek-v3.2} & Distorts difficulty spread \& harness gaps \\
+    \midrule
+    \multirow{2}{2.5cm}{\textbf{Downward Score Drops}}
+      & Parsed $\neq$ meta ($10.2\%$ vs.\ $52.8\%$; $0\%$ vs.\ $69.6\%$) & \texttt{SWE-Verified 500}: 2 corrupted JSONs & Fabricates large downward score collapses \\
+      & Missing \texttt{None} error state in summaries & \texttt{inspect\_scout} (\texttt{4ca60fb2}): retries $\to$ \texttt{False} (\#810, \#845) & Lowers pass rate while hiding infra errors \\
+    \bottomrule
+  \end{tabular}}
+\end{table}
+
+\begin{figure}[ht]
+  \centering
+  \includegraphics[width=\textwidth]{figures/fig_tmlr_invariants.pdf}
+  \caption{\textbf{Two flagship raw-archive cleaning findings.}
+  \textbf{(A)} On \texttt{TB2} (\texttt{terminus-2} shown), physical-telemetry deduplication removes 4,952 exact \texttt{trial\_name} duplicates (double-ingested across legacy web/Flight and UUID-bearing Harbor exports; Table~\ref{tab:tb2_dedup_sens}) that silently inflated 623 \texttt{terminus-2} cells into $n=8$--$12$.
+  \textbf{(B)} Across 13 \texttt{EEE} archives ($15.13\times$ row duplication), naive \texttt{.max()} aggregation alters $19.3\%$ of cells across 39 benchmarks, inflating \texttt{LiveBench Reasoning} by up to $+0.384$ (and creating a spurious $-25.7\%$ cross-benchmark prediction gain that vanishes to $-3.5\%, p=0.47$ after latest-timestamp deduplication).}
+  \label{fig:invariants}
+\end{figure}
+
+\begin{table}[ht]
+  \centering
+  \scriptsize
+  \setlength{\tabcolsep}{3.2pt}
+  \caption{\textbf{Forensic verification and deduplication-key sensitivity on raw \texttt{TB2} ($52{,}104$ rows, 14 upstream columns; \texttt{terminus-2} evaluated across 5-fold CV and 15-split $n=2\to 5$).} Across all 52,104 raw rows, the paper's physical-telemetry key matches Harbor's unique random 7-char base-62 \texttt{trial\_name} suffix with \textbf{100.0\% row-for-row set equality} (4,952 exact size-2 pairs; 0 FP, 0 FN; 0/47,152 coincidental collisions among unique runs). Every duplicate pair pairs one UUID/timestamp-bearing Harbor row with one blank-UUID legacy export containing unresolved \texttt{\$NN} Flight string placeholders, explaining why naive full-row deduplication drops 0 rows. All clean definitions---including zero-dedup restriction to untouched raw $n=5$ cells---yield invariant $\hat{\rho}$, Binomial bias, and $n=2\to 5$ BB MAE.}
+  \label{tab:tb2_dedup_sens}
+  \resizebox{\textwidth}{!}{%
+  \begin{tabular}{@{}lrrrrrr@{}}
+    \toprule
+    \textbf{\texttt{TB2 terminus-2} Variant} & \textbf{Dropped} & \textbf{$N_{\ge 5}$} & \textbf{$\hat{\rho}_{\text{MLE}}$ ($n\ge 5$)} & \textbf{5-Fold Bin Bias \texttt{@5/\^{}5}} & \textbf{$n=2\to 5$ BB MAE} & \textbf{$n=2\to 5$ Brier} \\
+    \midrule
+    1. Raw un-deduped (all $n\ge 5$, incl.\ 623 doubled cells) & 0     & 2,757 & 0.2605 & $+6.05 / -4.69$\,pp & 2.48 / 2.35\,pp & .0553 / .0509 \\
+    2. Strict full-row dedup (all 14 raw columns)              & 0     & 2,757 & \multicolumn{4}{c}{\emph{Identical to Row~1 (legacy copies omit \texttt{trial\_id}/timestamps \& use \texttt{\$NN} refs)}} \\
+    3. \texttt{trial\_name} dedup (all $n\ge 5$, incl.\ 94 clean $n=6$) & 4,952 & 2,754 & 0.2276 & $+5.85 / -4.58$\,pp & 2.44 / 2.39\,pp & .0569 / .0499 \\
+    4. \textbf{Paper physical-telemetry dedup (exact $n=5$)}   & \textbf{4,952} & \textbf{2,660} & \textbf{0.2275} & \textbf{+5.78 / $-$4.61\,pp} & \textbf{2.49 / 2.39\,pp} & \textbf{.0573 / .0502} \\
+    5. Conservative raw exact-$n=5$ only (\emph{zero dedup})   & 0     & 2,133 & 0.2340 & $+5.84 / -4.96$\,pp & 2.39 / 2.36\,pp & .0563 / .0543 \\
+    6. Deduped $n\ge 5$ capped to first 5 (incl.\ 94 $n=6$)    & 4,952 & 2,754 & 0.2282 & $+5.89 / -4.55$\,pp & 2.49 / 2.46\,pp & .0572 / .0506 \\
+    \bottomrule
+  \end{tabular}}
+\end{table}
+
+\paragraph{Pinned Source-Code Confirmations.}
+All code-level causes in Table~\ref{tab:forensics_9} were verified against local checkouts on December 12--13, 2026:
+\begin{itemize}[leftmargin=1.5em,itemsep=2pt]
+  \item \codepath{evaleval/every_eval_ever} (\texttt{HEAD 8ac62fb}, \texttt{v0.3.0}, open PR \texttt{\#374}): \codepath{converters/inspect/instance_level_adapter.py:349-380} assigns epoch-aggregated means back to individual rollout entries; \codepath{adapters/terminal_bench/adapter.py:404-426} sets \codepath{uncertainty.num_samples} to $T\times K$; four converters emit incompatible \codepath{sample_hash} definitions; 34-rollout \texttt{swe\_rebench} records reached 797\,MB (Issue \texttt{\#325}), prompting PR \texttt{\#374}'s three-file split.
+  \item \codepath{meridianlabs-ai/inspect_scout} (\texttt{HEAD 4ca60fb2}): lacks a native Harbor plugin (Issue \texttt{\#460}); \codepath{sources/_atif/events.py:44-112} emits zero \texttt{ToolEvent}s and skips steps where \texttt{step.metrics is None} (lines 55--56); \codepath{sources/_atif/transcripts.py:305-315} whitelists five metadata keys; \codepath{answer.py:214,253} (\texttt{\#810}) coerces exhausted retries to \texttt{False}; \codepath{summary.py:126} (\texttt{\#845}) omits errors and refusals from validation confusion matrices.
+\end{itemize}
+
+\begin{table}[ht]
+  \centering
+  \scriptsize
+  \caption{\textbf{Top distortions from naive cross-snapshot \texttt{.max()} vs.\ latest-snapshot deduplication (\texttt{v2b\_latest}) in \texttt{EEE}.} Across 1,178,889 raw rows ($\to$ 77,924 latest rows, $15.13\times$ compression), \texttt{.max()} shifts 1,497 of 7,748 cells ($19.32\%$) across 39 of 50 benchmarks.}
+  \label{tab:eee_snap}
+  \resizebox{\textwidth}{!}{%
+  \begin{tabular}{@{}lrrrrlrr@{}}
+    \toprule
+    \textbf{Benchmark Column} & \textbf{$N_{\text{obs}}$} & \textbf{Cells Shifted} & \textbf{\% Shifted} & \textbf{Max Inflation} & \textbf{Worst-Affected Model} & \textbf{\texttt{.max()}} & \textbf{Latest} \\
+    \midrule
+    \texttt{LiveBench Reasoning}      & 178 &  61 & 34.3\% & \textbf{+0.384} & \texttt{gpt-oss-120b}              & 0.776 & 0.392 \\
+    \texttt{LiveBench Coding\_1Turn}  & 184 &  49 & 26.6\% & \textbf{+0.359} & \texttt{gemini-2.0-flash-lite-001} & 0.593 & 0.234 \\
+    \texttt{AA LCR}                   & 445 &  49 & 11.0\% & \textbf{+0.353} & \texttt{kat-coder-pro-v1}          & 0.740 & 0.387 \\
+    \texttt{LiveBench Math}           & 178 &  52 & 29.2\% & \textbf{+0.160} & \texttt{grok-code-fast-1}          & 0.720 & 0.560 \\
+    \texttt{AA HLE}                   & 503 & 177 & 35.2\% & +0.037          & \texttt{dbrx}                      & 0.066 & 0.029 \\
+    \texttt{AA SciCode}               & 500 &  53 & 10.6\% & +0.029          & \texttt{gpt-oss-120b}              & 0.389 & 0.360 \\
+    \bottomrule
+  \end{tabular}}
+\end{table}
+
+\begin{table}[ht]
+  \centering
+  \scriptsize
+  \setlength{\tabcolsep}{4pt}
+  \caption{\textbf{Controlled unit-test verification and real 3-corpus sweep of \codepath{agent_reliability_audit.py}.} Part~A tests implementation correctness via synthetic fault injection, 40 near-miss negative controls (legitimate retries, stochastic floats, deterministic binary logs, weak single-bridge graphs), and a Gate~4 sensitivity curve (note these are controlled unit tests rather than an external out-of-sample false-positive benchmark); Part~B reports end-to-end runs on our three primary archives.}
+  \label{tab:cli_val}
+  \begin{tabular}{@{}lll@{}}
+    \toprule
+    \multicolumn{3}{@{}l}{\textbf{Part A: Controlled Fault-Injection, Near-Miss Negative Controls \& Sensitivity Curve}} \\
+    \midrule
+    \textbf{Test Suite (Runs)} & \textbf{Outcome} & \textbf{Interpretation} \\
+    \midrule
+    Fault Injection: Gates 1, 1b, 2, 4 (80 runs)   & 40/40 TP, 0/40 FP & Implementation sanity check ($1.000/1.000$) \\
+    Near-Miss G1: Retries / Floats / Det.\ Binary (30) & 0/30 FP           & Zero false dedup or overwrite warnings \\
+    Near-Miss G2a: Single Bridge $b=1$ (10 runs)   & 10/10 full-rank   & Certifies weak bridges (no false alarm) \\
+    Near-Miss G2b: Disjoint ST Counterexample (1)  & 1/1 caught (rank 7/8) & Flags Remark~1 rank deficiency \\
+    Gate 4 Sensitivity ($\rho=0.00/0.05/0.10/0.22$)& 0 / 6 / 10 / 10 detected & Clean power ramp ($0\%$ FP at $\rho=0$) \\
+    \bottomrule
+  \end{tabular}
+
+  \vspace{5pt}
+  \begin{tabular}{@{}lrrll@{}}
+    \toprule
+    \multicolumn{5}{@{}l}{\textbf{Part B: End-to-End Real 3-Corpus CLI Sweep ($n \ge 4$ after physical deduplication)}} \\
+    \midrule
+    \textbf{Corpus} & \textbf{$\hat{\rho}_{\text{CLI}}$} & \textbf{$\Delta\text{BIC}$} & \textbf{Flakiest Task ($1-\text{ICC}$)} & \textbf{Steadiest Task ($1-\text{ICC}$)} \\
+    \midrule
+    \texttt{TB2 terminus-2} & 0.228 & 648.6 & \texttt{cancel-async-tasks} (0.712) & \texttt{kv-store-grpc} (0.205) \\
+    \texttt{SWE-Py}         & 0.279 & 692.3 & \texttt{scim2-models-139} (0.716)   & \texttt{ytmusicapi-909} (0.184) \\
+    \texttt{SWE-Multi}      & 0.248 & 415.8 & \texttt{vinext-1837} (0.745)        & \texttt{arcadedb-4455} (0.161) \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\clearpage
+% =============================================================================
+\section{Additive Design Identifiability, Bridge-Removal Curve, Cross-Harness Pooling Ablation, A/A Nulls, and \texorpdfstring{\texttt{Exgentic v2}}{Exgentic v2} CIs}
+\label{app:bridge}
+% =============================================================================
+
+Even before measuring item-level interactions, separating average model ability from average harness offset requires a connected evaluation design. Under the additive logit baseline $\operatorname{logit} P_{m,s,t} = \theta_m + \gamma_s - b_t$ with anchors $\gamma_1 = 0, b_1 = 0$ ($P_{\text{free}} = M + S + T - 2$, where $s\in\{1,\dots,S\}$ indexes harnesses), let $G_{\text{MS}} = (V_M \cup V_S, E_{\text{MS}})$ be the model--harness bipartite graph and $\lambda_2(G_{\text{MS}})$ its Fiedler algebraic connectivity \citep{fiedler1973algebraic}.
+
+\begin{proposition}[Common-Task Design-Matrix Identifiability]
+\label{prop:ident}
+Assume a common-task design: every observed pair $(m,s) \in E_{\text{MS}}$ is evaluated across the same shared task set $\mathcal{T} = \{1,\dots,T\}$ with positive Fisher weights $W \succ 0$. Under the additive logit baseline, the Fisher information matrix $\mathcal{I} = X^\top W X$ attains full rank $P_{\text{free}}$ if and only if $G_{\text{MS}}$ is connected ($\lambda_2(G_{\text{MS}}) > 0$). If $G_{\text{MS}}$ splits into $C > 1$ components, $\mathcal{I}$ has exact rank deficiency $C - 1$.
+\end{proposition}
+\begin{proof}
+If $X\beta = 0$, fixing $(m_0, s_0) \in E_{\text{MS}}$ and varying $t$ forces $b_t$ constant, hence $b_t = 0$ via $b_1 = 0$. The system reduces to $\theta_m + \gamma_s = 0$ on $E_{\text{MS}}$ with $\gamma_1 = 0$. Shifting $\theta_m \mapsto \theta_m + c$ and $\gamma_s \mapsto \gamma_s - c$ on any non-anchor component leaves predictions invariant, producing a $(C-1)$-dimensional nullspace.
+\end{proof}
+
+\begin{remark}[Incomplete Three-Way Tables, Overdispersion Scaling, and Higher-Order Variance]
+\label{rmk:incomplete}
+When harnesses run disjoint task subsets (e.g., harness $A$ on tasks $\{1,2\}$, harness $B$ on $\{3,4\}$), connectivity of $G_{\text{MS}}$ and $G_{\text{MT}}$ is necessary but not sufficient: shifting $\gamma_B$ and $(b_3, b_4)$ together preserves predictions even if every model runs both harnesses. Moreover, under the Beta-Binomial overdispersion of Section~\ref{sec:betabinomial}, each cell's effective Fisher weight scales by $[1+(n-1)\rho]^{-1}$: because this factor is strictly positive, Proposition~\ref{prop:ident}'s rank criterion ($\lambda_2 > 0$) is invariant, while the Binomial-weight asymptotic $\operatorname{SE}(\hat{\gamma}_s)$ values in Table~\ref{tab:bridge} inflate by $\sqrt{1+(n-1)\rho}$ ($\approx 1.38\times$ at $n=5, \hat{\rho}=0.223$ on \texttt{TB2}), tightening real bridge requirements. Finally, full additive rank does not identify interaction variance or harness-specific overdispersion, which require crossed multi-trial bridge runs.
+\end{remark}
+
+Empirically, both full multi-harness \texttt{SWE-rebench} archives fragment into $C=2$ disconnected harness islands ($\lambda_2 = 0$, 1-dimensional rank deficiency): on \texttt{SWE-Py Clean-95} ($M=25, S=5, T=95$, $2{,}755$ cells, $P_{\text{free}} = 123$), Fisher rank is $122/123$; on \texttt{SWE-Multi All} ($M=14, S=4, T=111$, $1{,}776$ cells, $P_{\text{free}} = 127$), Fisher rank is $126/127$. By contrast, \texttt{TB2 Open-4} ($M=29, S=4, T=89$, $P_{\text{free}} = 120$, $b=18$ bridge models) is connected ($\lambda_2 = 0.9384$) and full rank ($120/120$; Tables~\ref{tab:bridge}--\ref{tab:cross_harness_pool}).
+
+\begin{table}[ht]
+  \centering
+  \scriptsize
+  \setlength{\tabcolsep}{4.5pt}
+  \caption{\textbf{Controlled bridge-removal ablation on common-task \texttt{TB2 Open-4} ($29\text{m}\times 4\text{s}\times 89\text{t}$, $P_{\text{free}} = 120$; Binomial Fisher weights---under Beta-Binomial $\hat{\rho}=0.223$ at $n=5$, asymptotic SEs inflate by $\approx 1.38\times$ per Remark~\ref{rmk:incomplete}).}}
+  \label{tab:bridge}
+  \begin{tabular}{@{}rrrrrrr@{}}
+    \toprule
+    \textbf{Bridges Kept ($b$)} & \textbf{Components ($C$)} & \textbf{Fiedler $\lambda_2$} & \textbf{Norm.\ $\lambda_2$} & \textbf{Fisher Rank} & \textbf{Condition $\kappa$} & \textbf{Mean $\operatorname{SE}(\hat{\gamma}_s)$ [logits]} \\
+    \midrule
+    18 (Full) & 1 & 0.9384 & 0.4674 & 120 / 120 & 2,075.3 & \textbf{0.0588} \\
+    12        & 1 & 0.6426 & 0.3426 & 120 / 120 & 2,062.9 & 0.0648 \\
+     8        & 1 & 0.4829 & 0.2579 & 120 / 120 & 1,849.6 & 0.0757 \\
+     4        & 1 & 0.2479 & 0.1376 & 120 / 120 & 2,096.6 & 0.0994 \\
+     2        & 1 & 0.1670 & 0.0906 & 120 / 120 & 1,780.8 & 0.1356 \\
+     1        & 1 & 0.0872 & 0.0489 & 120 / 120 & 1,823.9 & 0.1910 \\
+     0        & 4 & 0.0000 & 0.0000 & 117 / 120 & $\infty$ & $\infty$ \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\begin{table}[ht]
+  \centering
+  \scriptsize
+  \setlength{\tabcolsep}{4.5pt}
+  \caption{\textbf{Five-corpus internal A/A null control for Eq.~\eqref{eq:flip_identity} (200 random 2-vs-3 splits inside the \emph{same} harness).} Raw cross-split flips match real cross-harness levels ($14.6\%$--$18.3\%$), yet unbiased excess flips center dead on $0.00\%$.}
+  \label{tab:aa_null}
+  \begin{tabular}{@{}lrrrrrr@{}}
+    \toprule
+    \textbf{Single-Harness Corpus} & \textbf{Cells ($n=5$)} & \textbf{Raw Flip} & \textbf{Within Noise} & \textbf{Mean Excess} & \textbf{Split SD} & \textbf{95\% Null Interval} \\
+    \midrule
+    \texttt{TB2 terminus-2}     & 2,660 & 17.22\% & 17.23\% & $-0.017\%$ & 0.338\% & $[-0.739\%,\; +0.665\%]$ \\
+    \texttt{TB2 mini-swe-agent} & 1,150 & 14.63\% & 14.67\% & $-0.033\%$ & 0.472\% & $[-0.870\%,\; +0.929\%]$ \\
+    \texttt{TB2 openhands}      & 1,062 & 17.08\% & 17.04\% & $+0.038\%$ & 0.501\% & $[-0.880\%,\; +1.009\%]$ \\
+    \texttt{SWE-Py}             & 2,181 & 16.43\% & 16.45\% & $-0.019\%$ & 0.361\% & $[-0.674\%,\; +0.643\%]$ \\
+    \texttt{SWE-Multi}          & 1,554 & 18.27\% & 18.33\% & $-0.058\%$ & 0.452\% & $[-0.840\%,\; +0.881\%]$ \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\begin{table}[ht]
+  \centering
+  \scriptsize
+  \setlength{\tabcolsep}{3.5pt}
+  \caption{\textbf{Archive-level domain variance partition on balanced \texttt{Exgentic v2} (9,019 crossed runs across 4 core harnesses; 1,037 partial-harness rows excluded from the 10,056-row full archive) with 500$\times$ stratified within-cell bootstrap 95\% CIs.} Variance components subtract finite-sample within-\texttt{(model, harness)} variance ($\hat{\sigma}^2_M = \max(\sum w u_m^2 - \hat{\sigma}^2_w/\bar{n}_M, 0)$, $\hat{\sigma}^2_H = \max(\sum w u_s^2 - \hat{\sigma}^2_w/\bar{n}_H, 0)$, $\hat{\sigma}^2_{M\times H} = \max(\sum w r_{m,s}^2 - \sum w(\hat{\sigma}^2_w/n_{m,s}), 0)$, where $w_{m,s} = n_{m,s}/\sum n_{m,s}$ and $\hat{\sigma}^2_w$ pools task+trial variance within each \texttt{(model, harness)} cell because published metadata lack aligned cross-harness task IDs). Non-negative truncation produces slight right-skewness in small-$M$ bootstrap CIs; all three \texttt{TAU2} suites remain non-overlapping against coding (\texttt{SWE-bench}).}
+  \label{tab:exgentic_ci}
+  \resizebox{\textwidth}{!}{%
+  \begin{tabular}{@{}lrrrrrrrr@{}}
+    \toprule
+    \textbf{Benchmark} & \textbf{$M$} & \textbf{$S$} & \textbf{$N_{\text{rows}}$} & \textbf{Runs / $(m,s)$ (min--max)} & \textbf{H + $M\times H$ Total} & \textbf{Total Boot 95\% CI} & \textbf{Non-Task Share} & \textbf{Non-Task Boot 95\% CI} \\
+    \midrule
+    \texttt{SWE-bench}      & 5 & 4 & 1,959 &  83--100 &  1.50\% & $[1.07\%,\;  3.79\%]$ & 39.9\% & $[27.3\%,\;  68.2\%]$ \\
+    \texttt{BrowseComp+}    & 5 & 4 & 1,948 &  51--100 &  1.85\% & $[1.16\%,\;  4.27\%]$ & 44.4\% & $[29.6\%,\;  71.9\%]$ \\
+    \texttt{TAU2-Airline}   & 4 & 4 &   878 &  30--100 &  7.83\% & $[5.78\%,\; 12.70\%]$ & 52.3\% & $[39.1\%,\;  70.0\%]$ \\
+    \texttt{TAU2-Retail}    & 4 & 4 & 1,719 &  26--199 & 16.65\% & $[13.88\%,\; 20.40\%]$ & 60.6\% & $[51.7\%,\;  68.5\%]$ \\
+    \texttt{TAU2-Telecom}   & 4 & 4 & 1,715 &  30--200 & \textbf{22.09\%} & $[19.66\%,\; 25.89\%]$ & 76.0\% & $[69.4\%,\;  82.0\%]$ \\
+    \texttt{AppWorld}       & 2 & 4 &   800 & 100--100 & 12.01\% & $[7.95\%,\; 17.99\%]$ & 96.0\% & $[84.7\%,\; 100.0\%]$ \\
+    \bottomrule
+  \end{tabular}}
+\end{table}
+
+\begin{table}[ht]
+  \centering
+  \scriptsize
+  \setlength{\tabcolsep}{4.5pt}
+  \caption{\textbf{Nested cross-harness pooling hierarchy on \texttt{TB2 Open-4} (5-fold cell CV across all $N=5{,}472$ physically deduplicated exact-$n=5$ cells; $M=32$ models, 19 bridges, $S=4$ harnesses, $T=89$ tasks, $64$ $(m,s)$ pairs, L2 $\lambda=0.1$).} Additive pooling (\texttt{B}, \texttt{B2}) inflates $\hat{\rho}$ by $+25\%$ overall ($0.226 \to 0.282$) and up to $0.359$ on \texttt{claude-code} (vs.\ $0.228$ fixed-harness), while degrading $(m,s)$ \texttt{pass@1} MAE $4.2\times$ ($0.51 \to 2.14$\,pp). Model$\times$harness ability with shared task difficulty (\texttt{C}) gains $+22.2$ nats OOF LL over fully unpooled \texttt{D} ($p=0.566$) by stabilizing small-$M$ \texttt{claude-code} task estimates ($M=7$), yet still absorbs unmodeled $H\times T$ shifts into inflated $\hat{\rho}$ ($0.272$ overall; $0.356$ on \texttt{claude-code}).}
+  \label{tab:cross_harness_pool}
+  \resizebox{\textwidth}{!}{%
+  \begin{tabular}{@{}llrrrr@{}}
+    \toprule
+    \textbf{Model Hierarchy} & \textbf{Linear Predictor \& $\rho$} & \textbf{OOF $\hat{\rho}$ (Full \texttt{cc} $\hat{\rho}$)} & \textbf{5-Fold OOF LL} & \textbf{Brier \texttt{@1/@5/\^{}5}} & \textbf{$(m,s)$ MAE \texttt{@1/@5/\^{}5} [pp]} \\
+    \midrule
+    \texttt{A\_Pooled\_NoHarness}     & $\theta_m - b_t$, global $\rho$          & 0.283 (0.284) & $-5527.7$ & .0531 / .1090 / .0786 & 2.15 / 2.95 / 2.96 \\
+    \texttt{B\_Pooled\_Additive}      & $\theta_m + \gamma_s - b_t$, global $\rho$ & 0.282 (0.284) & $-5528.7$ & .0531 / .1091 / .0786 & 2.14 / 2.95 / 2.93 \\
+    \texttt{B2\_Pooled\_Additive\_RhoS}& $\theta_m + \gamma_s - b_t$, per-harness $\rho_s$ & 0.281 (0.359) & $-5526.6$ & .0531 / .1093 / .0787 & 2.12 / 3.05 / 2.92 \\
+    \texttt{C\_MxH\_SharedTask}       & $\theta_{m,s} - b_t$, per-harness $\rho_s$ & 0.272 (0.356) & \textbf{$-5508.1$} & .0525 / .1092 / \textbf{.0775} & 0.56 / \textbf{2.18 / 2.09} \\
+    \texttt{D\_Fixed\_Harness}        & $\theta_{m,s} - b_{s,t}$, per-harness $\rho_s$ & \textbf{0.226 (0.228)} & $-5530.3$ & \textbf{.0517 / .1088} / .0779 & \textbf{0.51} / 2.52 / 2.16 \\
+    \bottomrule
+  \end{tabular}}
+\end{table}
+
+\noindent\textbf{Low-$n$ ($n=2\to 5$, 15 splits) and L2 Regularization Checks on \texttt{TB2 Open-4}.}
+In zero-trial prediction from $n=2$ rollouts across all $N=5{,}472$ cells, \texttt{D\_Fixed\_Prior} ($\hat{\rho}=0.225$) outperforms \texttt{B\_Additive\_Prior} ($\hat{\rho}=0.285$) on strictly held-out $k=3$ LL ($-4034.4$ vs.\ $-4154.0$, $+119.6$ nats), Full-5 \texttt{pass\^{}5} MAE ($2.53$ vs.\ $3.12$\,pp), and cell Brier (\texttt{@5}/\texttt{\^{}5}: $.0989/.0717$ vs.\ $.1061/.0775$). Once $k_2$ is observed on every cell, conjugate Beta-Binomial updating partially absorbs cell-level cross-harness shifts, so posterior MAEs converge across specifications (\texttt{B\_Additive\_Post}: $2.34/2.26$\,pp, \texttt{C\_MxH\_Post}: $2.54/2.20$\,pp, \texttt{D\_Fixed\_Post}: $2.59/2.24$\,pp). Sweeping L2 regularization $\lambda \in \{0.02, 0.1, 0.5, 1.0\}$ confirms this bias--variance pattern: \texttt{B\_Pooled\_Additive} remains overdispersion-inflated across the entire grid ($\hat{\rho}\in[0.280, 0.304]$, best OOF LL $-5528.7$ at $\lambda=0.1$), whereas \texttt{D\_Fixed\_Harness} peaks at $\lambda=0.1$ ($-5530.3$, $\hat{\rho}=0.226$, lowest Brier $.1088$) and loses OOF LL primarily under under-regularized ($\lambda=0.02$: $-5582.2$) or over-regularized ($\lambda=1.0$: $-5663.5$) small-$M$ task-difficulty fits.
+
+\clearpage
+% =============================================================================
+\section{Beta-Binomial 5-Fold CV, 2PL/MIRT \& Beta-Mixture Controls, Held-Out \texorpdfstring{$k=3$}{k=3}, Equal-Budget, Small-\texorpdfstring{$M$}{M}, and Config Sensitivity}
+\label{app:bb_details}
+% =============================================================================
+
+Table~\ref{tab:bb_cv} and Figures~\ref{fig:bb}--\ref{fig:tail_cal} present the 5-fold zero-trial held-out calibration and extreme-tail reliability results supporting Section~\ref{sec:three_whys}; Table~\ref{tab:mirt_check} compares 1D Rasch against regularized 2PL and 2D/3D MIRT; Table~\ref{tab:betamix_comp} benchmarks single-Beta IRT against $K\in\{2,3\}$ Beta mixtures \citep{tironi2026fewtrials} and Gauss-Hermite Logit-Normal IRT; Tables~\ref{tab:heldout3}--\ref{tab:cost_ladder_boot} detail the disjoint held-out $k=3$ ablation, equal-budget 40\% showdown, small-cohort operating limit, config sensitivity, $n=2$ headline-model recovery, $n\in\{2,3,4,5\}$ cost--accuracy ladder, and offline task-cluster bootstrap 95\% CI coverage at $n=2$.
+
+\begin{table}[ht]
+  \centering
+  \scriptsize
+  \setlength{\tabcolsep}{3.0pt}
+  \caption{\textbf{5-fold zero-trial held-out cell CV across three exact-$n=5$ benchmarks.} All values in \texttt{5-Fold OOF $\Delta$LL (vs.\ Bin)} are strictly relative to \texttt{Binomial Rasch} under inner-CV tuned regularization. Single-scalar \texttt{BB\_Global} reduces Binomial Jensen bias by 90\%--99\% (two-way CGM $t \ge 5.85$, full-fit $\Delta\text{BIC} \ge +416$) and captures $\sim 95\%$ of the held-out log-likelihood gain obtained by the tested hierarchical Beta-Binomial extensions; incremental gains of hierarchical extensions over \texttt{BB\_Global} are modest ($p=0.10$--$0.43$ under two-way clustering).}
+  \label{tab:bb_cv}
+  \resizebox{\textwidth}{!}{%
+  \begin{tabular}{@{}llrrrrrrrrr@{}}
+    \toprule
+    \textbf{Benchmark} & \textbf{Model} & \textbf{$\hat{\rho}$ {\tiny (Boot 95\% CI)}} & \textbf{OOF $\Delta$LL (vs.\ Bin)} & \textbf{2-Way CGM $t$ ($p$)$^\dagger$} & \textbf{Full-Fit $\Delta$BIC$^\ddagger$} & \textbf{\texttt{pass@5} Bias} & \textbf{\texttt{pass\^{}5} Bias} & \textbf{Hist TVD} & \textbf{MAE \texttt{@5}} & \textbf{MAE \texttt{\^{}5}} \\
+    \midrule
+    \multirow{4}{*}{\shortstack[l]{\textbf{TB2}\\\texttt{terminus-2}\\($N=2{,}660$)}}
+      & \texttt{Binomial Rasch} & 0.000 & 0.0 & --- & 0.0 & $+5.78$\,pp & $-4.61$\,pp & 10.39\% & 0.0584 & 0.0484 \\
+      & \texttt{BB\_Global} (1 $\rho$) & 0.223 {\tiny [0.194, 0.255]} & \textbf{+439.2} & \textbf{6.48} ($3.2\text{e-}7$) & \textbf{+601.0} & $+0.50$\,pp & $-0.03$\,pp & 1.45\% & 0.0248 & 0.0223 \\
+      & \texttt{BB\_Task}       & 0.227 & +461.3 & 1.54 ($0.133$) & --- & $+0.23$\,pp & $+0.04$\,pp & \textbf{1.08\%} & 0.0247 & 0.0224 \\
+      & \texttt{BB\_Model\_Task}& 0.227 & +465.4 & 1.72 ($0.096$) & --- & $+0.20$\,pp & $+0.13$\,pp & 1.16\% & \textbf{0.0220} & \textbf{0.0189} \\
+    \midrule
+    \multirow{4}{*}{\shortstack[l]{\textbf{SWE-Py}\\\texttt{swelike-py}\\($N=2{,}181$)}}
+      & \texttt{Binomial Rasch} & 0.000 & 0.0 & --- & 0.0 & $+5.98$\,pp & $-7.07$\,pp & 13.05\% & 0.0598 & 0.0739 \\
+      & \texttt{BB\_Global} (1 $\rho$) & 0.274 {\tiny [0.230, 0.326]} & \textbf{+501.8} & \textbf{6.43} ($1.8\text{e-}6$) & \textbf{+694.6} & $+0.53$\,pp & $-0.45$\,pp & 1.84\% & 0.0370 & 0.0358 \\
+      & \texttt{BB\_Model}      & 0.289 & +526.2 & 1.49 ($0.150$) & --- & $+0.36$\,pp & $-0.19$\,pp & 1.61\% & \textbf{0.0219} & \textbf{0.0231} \\
+      & \texttt{BB\_Model\_Task}& 0.284 & +528.0 & 0.80 ($0.431$) & --- & $+0.32$\,pp & $-0.15$\,pp & \textbf{1.52\%} & 0.0237 & 0.0237 \\
+    \midrule
+    \multirow{4}{*}{\shortstack[l]{\textbf{SWE-Multi}\\5 Languages\\($N=1{,}554$)}}
+      & \texttt{Binomial Rasch} & 0.000 & 0.0 & --- & 0.0 & $+5.17$\,pp & $-6.37$\,pp & 11.53\% & 0.0517 & 0.0669 \\
+      & \texttt{BB\_Global} (1 $\rho$) & 0.240 {\tiny [0.179, 0.317]} & \textbf{+397.2} & \textbf{5.85} ($5.7\text{e-}5$) & \textbf{+415.8} & $+0.15$\,pp & $-0.13$\,pp & \textbf{1.36\%} & 0.0278 & 0.0337 \\
+      & \texttt{BB\_Model}      & 0.246 & +417.3 & 1.41 ($0.183$) & --- & $+0.17$\,pp & $+0.21$\,pp & 1.39\% & \textbf{0.0143} & \textbf{0.0182} \\
+      & \texttt{BB\_Model\_Task}& 0.245 & +416.6 & 1.26 ($0.229$) & --- & $+0.12$\,pp & $+0.33$\,pp & 1.48\% & \textbf{0.0143} & \textbf{0.0169} \\
+    \bottomrule
+  \end{tabular}}
+  \vspace{2pt}
+  {\raggedright \scriptsize $^\dagger$For \texttt{BB\_Global}, the two-way CGM $t$-test evaluates gain over \texttt{Binomial Rasch}; for hierarchical extensions (\texttt{BB\_Task}, \texttt{BB\_Model}, \texttt{BB\_Model\_Task}), two-way CGM $t$-tests evaluate the \emph{incremental} OOF $\Delta$LL over \texttt{BB\_Global} under uniform fixed ridge $\lambda=2.0$ ($\Delta\text{LL}_{\text{vs.\ Global}} = +23.3/+26.0$ on \texttt{TB2}, $+24.8/+17.0$ on \texttt{SWE-Py}, $+19.6/+18.5$ on \texttt{SWE-Multi}), whereas the \texttt{OOF $\Delta$LL (vs.\ Bin)} column uniformly reports total inner-CV gain over \texttt{Binomial Rasch} for every row ($+22.1/+26.2$, $+24.4/+26.2$, $+20.1/+19.4$ above \texttt{BB\_Global}). $^\ddagger$Full-sample in-sample MLE $\Delta\text{BIC} = 2\,\Delta\text{LL}_{\text{in}} - \ln(N)$ (distinct from 5-fold OOF $\Delta$LL, which additionally penalizes Binomial overfitting): in-sample $\Delta\text{LL}_{\text{in}} = 304.5$ (\texttt{TB2}), $351.2$ (\texttt{SWE-Py}), $211.6$ (\texttt{SWE-Multi}); $\Delta\text{AIC} \in [421.1, 700.3]$; five-fold $\rho$ SD $\le 0.012$. \par}
+\end{table}
+
+\begin{figure}[ht]
+  \centering
+  \includegraphics[width=\textwidth]{figures/fig_tmlr_bb_cv.pdf}
+  \caption{\textbf{5-fold zero-trial held-out calibration across three exact-$n=5$ benchmarks.}
+  \textbf{(A)} Empirical 5-trial \texttt{TB2} histogram vs.\ Binomial (TVD $10.4\%$) and \texttt{BB\_Global} (TVD $1.4\%$).
+  \textbf{(B)} Out-of-fold Jensen bias reduced by 90\%--99\%.
+  \textbf{(C)} Parsimony vs.\ hierarchical extensions: one scalar captures $\sim 95\%$ of the tested hierarchical held-out $\Delta$LL gain.}
+  \label{fig:bb}
+\end{figure}
+
+\begin{figure}[ht]
+  \centering
+  \includegraphics[width=0.96\textwidth]{figures/fig_tmlr_tail_cal.pdf}
+  \caption{\textbf{5-fold zero-trial held-out extreme-tail calibration curves ($N = 6{,}395$ unseen cells pooled across \texttt{TB2}, \texttt{SWE-Py}, and \texttt{SWE-Multi}; 10 equal-frequency bins with 95\% Wilson CIs).}
+  \textbf{(A)} Upper tail $P(k = 5/5)$ (\texttt{pass\^{}5}): Binomial IRT systematically under-predicts five-trial consistency across every probability bin (pooled ECE $6.1\%$, binary log-loss BCE $0.358$), whereas single-scalar Beta-Binomial tracks the diagonal closely (ECE $1.8\%$, BCE $0.308$; ECE drops from $4.6\%$--$7.2\%$ to $1.8\%$--$2.5\%$ individually across all three benchmarks).
+  \textbf{(B)} Lower tail $P(k = 0/5)$ ($1-\texttt{pass@5}$): Binomial IRT systematically under-predicts complete failures (ECE $6.5\%$, BCE $0.408$), whereas Beta-Binomial cuts pooled ECE to $2.8\%$ and BCE to $0.339$.}
+  \label{fig:tail_cal}
+\end{figure}
+
+\begin{table}[ht]
+  \centering
+  \scriptsize
+  \setlength{\tabcolsep}{3.5pt}
+  \caption{\textbf{Does higher-dimensional IRT remove U-shaped overdispersion? 5-fold cell CV (Part~A) and $n=2\to 5$ extrapolation (Part~B) comparing 1D Rasch vs.\ regularized 2PL IRT and 2D/3D MIRT across all three exact-$n=5$ benchmarks.} Regularization $\lambda$ is tuned per model on an L2 grid to maximize Binomial OOF LL. Adding item discrimination (2PL) or 2--3 latent dimensions (2D/3D MIRT) absorbs only $6\%$--$10\%$ of out-of-fold overdispersion ($\hat{\rho}_{\text{res}}$ remains $0.23$--$0.29$, leaving $8.5\%$--$12.0\%$ TVD and $4$--$6$\,pp Jensen bias), whereas adding one Beta-Binomial scalar to 1D Rasch outperforms every Binomial 2PL/MIRT model by $+252$ to $+367$ nats OOF LL and matches 2D MIRT + BB on $n=2\to 5$ extrapolation.}
+  \label{tab:mirt_check}
+  \resizebox{\textwidth}{!}{%
+  \begin{tabular}{@{}llrrrr|rr@{}}
+    \toprule
+    \multicolumn{8}{@{}l}{\textbf{Part A: 5-Fold Cell Cross-Validation (Binomial Likelihood vs.\ +1 Scalar Residual Beta-Binomial)}} \\
+    \midrule
+    \textbf{Benchmark} & \textbf{Mean Model} & \textbf{Bin OOF LL} & \textbf{Bias \texttt{@5 / \^{}5}} & \textbf{Bin TVD} & \textbf{Residual $\hat{\rho}_{\text{res}}$} & \textbf{+BB OOF LL} & \textbf{+BB TVD} \\
+    \midrule
+    \multirow{4}{*}{\texttt{TB2}}
+      & \texttt{1D Rasch}               & $-3155.0$ & $+5.7 / -4.7$\,pp & 10.41\% & 0.252 & \textbf{$-2727.9$} & 1.16\% \\
+      & \texttt{2PL IRT} ($\lambda=10$) & $-3066.8$ & $+4.6 / -4.1$\,pp &  8.60\% & 0.235 & $-2692.2$ & 1.15\% \\
+      & \texttt{2D MIRT} ($\lambda=6$)  & $-3080.3$ & $+5.0 / -4.1$\,pp &  9.11\% & 0.240 & $-2699.1$ & 1.93\% \\
+      & \texttt{3D MIRT} ($\lambda=6$)  & $-2980.3$ & $+4.6 / -3.9$\,pp &  8.49\% & 0.227 & $-2667.9$ & 2.84\% \\
+    \midrule
+    \multirow{4}{*}{\texttt{SWE-Py}}
+      & \texttt{1D Rasch}               & $-2842.1$ & $+6.0 / -7.1$\,pp & 13.07\% & 0.309 & \textbf{$-2344.6$} & 1.48\% \\
+      & \texttt{2PL IRT} ($\lambda=10$) & $-2751.4$ & $+5.2 / -5.7$\,pp & 10.88\% & 0.291 & $-2311.5$ & 1.53\% \\
+      & \texttt{2D MIRT} ($\lambda=6$)  & $-2711.4$ & $+5.2 / -6.0$\,pp & 11.23\% & 0.288 & $-2293.1$ & 1.87\% \\
+      & \texttt{3D MIRT} ($\lambda=6$)  & $-2749.5$ & $+5.0 / -5.5$\,pp & 10.44\% & 0.290 & $-2337.4$ & 2.38\% \\
+    \midrule
+    \multirow{4}{*}{\texttt{SWE-Multi}}
+      & \texttt{1D Rasch}               & $-2065.9$ & $+5.5 / -6.6$\,pp & 12.10\% & 0.286 & \textbf{$-1733.2$} & 1.29\% \\
+      & \texttt{2PL IRT} ($\lambda=10$) & $-2008.4$ & $+4.4 / -5.1$\,pp &  9.46\% & 0.268 & $-1706.1$ & 1.26\% \\
+      & \texttt{2D MIRT} ($\lambda=12$) & $-2031.6$ & $+5.5 / -6.5$\,pp & 12.00\% & 0.281 & $-1720.8$ & 2.23\% \\
+      & \texttt{3D MIRT} ($\lambda=12$) & $-2030.5$ & $+5.5 / -6.5$\,pp & 12.02\% & 0.281 & $-1722.4$ & 2.56\% \\
+    \bottomrule
+  \end{tabular}}
+
+  \vspace{5pt}
+  \resizebox{\textwidth}{!}{%
+  \begin{tabular}{@{}lrrrrrr@{}}
+    \toprule
+    \multicolumn{7}{@{}l}{\textbf{Part B: $n=2 \to 5$ Extrapolation (10 Random Splits; Leaderboard MAE \texttt{@5/\^{}5} [pp] and Cell Brier \texttt{@5/\^{}5})}} \\
+    \midrule
+    \textbf{Method ($n=2$)} & \textbf{\texttt{TB2} MAE} & \textbf{\texttt{TB2} Brier} & \textbf{\texttt{SWE-Py} MAE} & \textbf{\texttt{SWE-Py} Brier} & \textbf{\texttt{SWE-Multi} MAE} & \textbf{\texttt{SWE-Multi} Brier} \\
+    \midrule
+    \texttt{1D Rasch (Binomial)}  & 5.31 / 4.58 & .0679 / .0604 & 5.81 / 5.75 & .0744 / .0736 & 4.98 / 5.97 & .0714 / .0696 \\
+    \texttt{2PL IRT (Binomial)}   & 4.47 / 4.15 & .0652 / .0575 & 5.28 / 4.93 & .0709 / .0704 & 4.42 / 5.11 & .0672 / .0653 \\
+    \texttt{2D MIRT (Binomial)}   & 4.97 / 4.27 & .0654 / .0578 & 5.45 / 5.36 & .0705 / .0715 & 5.08 / 6.04 & .0714 / .0697 \\
+    \texttt{1D Rasch + BB\_Post}  & \textbf{2.44} / 2.56 & .0564 / .0507 & 2.76 / 2.97 & .0559 / \textbf{.0602} & 2.45 / \textbf{2.63} & .0583 / \textbf{.0559} \\
+    \texttt{2D MIRT + BB\_Post}   & 2.46 / \textbf{2.55} & \textbf{.0559 / .0500} & \textbf{2.69 / 2.95} & \textbf{.0552 / .0602} & \textbf{2.42} / 2.69 & \textbf{.0582} / .0561 \\
+    \bottomrule
+  \end{tabular}}
+\end{table}
+
+\begin{table}[ht]
+  \centering
+  \scriptsize
+  \setlength{\tabcolsep}{2.8pt}
+  \caption{\textbf{Head-to-head comparison against $K\in\{2,3\}$ Beta-Binomial mixtures \citep{tironi2026fewtrials} and Gauss-Hermite Logit-Normal IRT across 5-fold zero-trial CV (Part~A, $n=5$) and 15-split $n=2\to 5$ extrapolation (Part~B).} In Part~A, all parenthetical $\Delta$ values are strictly relative to \texttt{Single\_BB\_IRT\_Global} (with uniform fixed ridge $\lambda=2.0$ for \texttt{BB\_Task}/\texttt{BB\_Model}). \texttt{ModelOnly\_BetaMix\_K} fits per-model marginal mixtures $\sum_{c=1}^K w_{m,c}\operatorname{Beta}(a_{m,c},b_{m,c})$ without IRT $b_t$; \texttt{IRT\_BetaMix\_LocScale\_K} fits Rasch-anchored $K$-component Beta mixtures with exact Bayes mixture posteriors. At $n=5$, marginal $K=2, 3$ mixtures match per-model marginal histograms tightly (lowest LB MAE and TVD) yet overfit cell OOF LL by $-625$ to $-1{,}202$ nats and double cell Brier. At $n=2$, $k_2\in\{0,1,2\}$ carries only 2 degrees of freedom (already saturated by $K=1$), so $K=2, 3$ marginal mixtures add zero gain over $K=1$ at $30\times$--$100\times$ runtime while forfeiting $15\%$--$26\%$ cell Brier and $0.08$--$0.12$ nats/cell held-out $k=3$ LL to IRT models; structured single-Beta IRT (\texttt{BB\_Task} on \texttt{TB2}, \texttt{BB\_Model} on \texttt{SWE-Py}/\texttt{SWE-Multi}) beats every mixture and logit-normal baseline on cell Brier and OOF/HO3 LL.}
+  \label{tab:betamix_comp}
+  \resizebox{\textwidth}{!}{%
+  \begin{tabular}{@{}llrrrrrrrr@{}}
+    \toprule
+    \multicolumn{10}{@{}l}{\textbf{Part A: 5-Fold Zero-Trial Held-Out Cell CV ($n=5$; Parameter Count $P$, Mean Fit Time/Fold, OOF LL, TVD, LB MAE, Cell Brier, Tail ECE)}} \\
+    \midrule
+    \textbf{Bench} & \textbf{Model} & \textbf{$P$} & \textbf{Sec} & \textbf{OOF LL ($\Delta$ vs.\ BB-G)} & \textbf{TVD} & \textbf{Bias \texttt{@5/\^{}5}} & \textbf{MAE \texttt{@5/\^{}5}} & \textbf{Brier \texttt{@5/\^{}5}} & \textbf{Tail ECE \texttt{\^{}5/0}} \\
+    \midrule
+    \multirow{8}{*}{\texttt{TB2}}
+      & \texttt{Binomial\_IRT}             & 120 & 0.03 & $-3163.5$ ($-439.2$) & 10.39\% & $+5.78/-4.61$ & 5.84 / 4.84 & .1076 / .0926 & 4.62 / 6.55\% \\
+      & \texttt{LogitNormal\_IRT}          & 121 & 0.96 & $-2738.4$ ($-14.0$)  &  1.53\% & $+0.48/-0.06$ & 2.49 / 2.25 & .1004 / .0872 & \textbf{1.44} / 1.35\% \\
+      & \texttt{Single\_BB\_IRT\_Global}   & 121 & 0.14 & $-2724.3$ ($0.0$)    &  1.45\% & $+0.50/-0.03$ & 2.48 / 2.23 & .1002 / .0874 & 1.85 / 1.83\% \\
+      & \texttt{Single\_BB\_IRT\_Task}     & 210 & 0.13 & \textbf{$-2701.1$ ($+23.3$)} & 1.07\% & $+0.17/+0.05$ & 2.48 / 2.24 & \textbf{.0991 / .0867} & 1.72 / 1.50\% \\
+      & \texttt{ModelOnly\_BetaMix\_K1}    &  64 & 0.07 & $-3911.9$ ($-1187.6$)&  2.31\% & $+0.42/+0.57$ & 0.87 / 1.19 & .2287 / .1427 & 3.09 / 3.05\% \\
+      & \texttt{ModelOnly\_BetaMix\_K2}    & 160 & 1.81 & $-3926.4$ ($-1202.1$)&  1.13\% & $+0.04/+0.19$ & 0.27 / 0.47 & .2286 / .1427 & 2.44 / 2.83\% \\
+      & \texttt{ModelOnly\_BetaMix\_K3}    & 256 & 5.16 & $-3921.5$ ($-1197.2$)& \textbf{0.94\%} & $-0.01/+0.31$ & \textbf{0.26 / 0.44} & .2286 / .1427 & 2.45 / 2.88\% \\
+      & \texttt{IRT\_BetaMix\_LocScale\_K2}& 124 & 0.95 & $-2724.2$ ($+0.2$)   &  1.33\% & $+0.37/-0.01$ & 2.40 / 2.25 & .1002 / .0872 & 1.80 / \textbf{1.31\%} \\
+    \midrule
+    \multirow{8}{*}{\texttt{SWE-Py}}
+      & \texttt{Binomial\_IRT}             & 117 & 0.03 & $-2837.0$ ($-501.8$) & 13.05\% & $+5.98/-7.07$ & 5.98 / 7.39 & .1148 / .1175 & 7.21 / 7.64\% \\
+      & \texttt{LogitNormal\_IRT}          & 118 & 1.01 & $-2324.4$ ($+10.9$)  &  1.11\% & $+0.72/-0.15$ & 3.50 / 3.73 & .1058 / .1068 & \textbf{1.98} / 3.09\% \\
+      & \texttt{Single\_BB\_IRT\_Global}   & 118 & 0.12 & $-2335.3$ ($0.0$)    &  1.84\% & $+0.53/-0.45$ & 3.70 / 3.58 & .1068 / .1067 & 2.50 / 3.82\% \\
+      & \texttt{Single\_BB\_IRT\_Model}    & 141 & 0.11 & \textbf{$-2310.4$ ($+24.8$)} & 1.57\% & $+0.33/-0.16$ & 1.97 / 2.14 & \textbf{.1048 / .1056} & 2.25 / 2.92\% \\
+      & \texttt{ModelOnly\_BetaMix\_K1}    &  46 & 0.06 & $-3343.5$ ($-1008.2$)&  1.97\% & $+0.19/+0.36$ & 0.49 / 0.58 & .2185 / .2076 & 3.21 / 4.19\% \\
+      & \texttt{ModelOnly\_BetaMix\_K2}    & 115 & 1.59 & $-3387.6$ ($-1052.3$)&  0.67\% & $-0.11/-0.05$ & \textbf{0.25} / 0.24 & .2185 / .2078 & 2.71 / 4.74\% \\
+      & \texttt{ModelOnly\_BetaMix\_K3}    & 184 & 5.09 & $-3389.6$ ($-1054.3$)& \textbf{0.44\%} & $-0.15/+0.04$ & 0.26 / \textbf{0.22} & .2185 / .2078 & 3.11 / 4.72\% \\
+      & \texttt{IRT\_BetaMix\_LocScale\_K2}& 121 & 0.81 & $-2320.0$ ($+15.3$)  &  1.07\% & $+0.05/-0.33$ & 3.84 / 3.36 & .1061 / .1061 & 2.10 / \textbf{2.58\%} \\
+    \midrule
+    \multirow{8}{*}{\texttt{SWE-Multi}}
+      & \texttt{Binomial\_IRT}             & 124 & 0.03 & $-2179.3$ ($-397.2$) & 11.53\% & $+5.17/-6.37$ & 5.17 / 6.69 & .1108 / .1180 & 6.76 / 6.23\% \\
+      & \texttt{LogitNormal\_IRT}          & 125 & 0.61 & $-1800.0$ ($-17.9$)  &  2.82\% & $+0.20/-0.37$ & 2.63 / 3.68 & .1049 / .1083 & 2.44 / 2.70\% \\
+      & \texttt{Single\_BB\_IRT\_Global}   & 125 & 0.11 & $-1782.1$ ($0.0$)    &  1.36\% & $+0.15/-0.13$ & 2.78 / 3.37 & .1053 / .1090 & 2.59 / 3.02\% \\
+      & \texttt{Single\_BB\_IRT\_Model}    & 139 & 0.11 & \textbf{$-1762.5$ ($+19.6$)} & 1.46\% & $+0.20/+0.25$ & 1.06 / 1.44 & \textbf{.1041 / .1079} & \textbf{2.26} / 2.73\% \\
+      & \texttt{ModelOnly\_BetaMix\_K1}    &  28 & 0.03 & $-2394.7$ ($-612.6$) &  2.65\% & $+0.54/+0.24$ & 0.74 / 0.61 & .2113 / .1872 & 3.21 / 4.40\% \\
+      & \texttt{ModelOnly\_BetaMix\_K2}    &  70 & 1.02 & $-2407.3$ ($-625.2$) &  0.82\% & $+0.03/-0.04$ & 0.23 / 0.17 & .2112 / .1873 & 3.20 / 4.56\% \\
+      & \texttt{ModelOnly\_BetaMix\_K3}    & 112 & 3.06 & $-2409.0$ ($-626.9$) & \textbf{0.48\%} & $-0.04/+0.02$ & \textbf{0.19 / 0.12} & .2112 / .1873 & 3.20 / 4.55\% \\
+      & \texttt{IRT\_BetaMix\_LocScale\_K2}& 128 & 1.23 & $-1785.2$ ($-3.1$)   &  1.41\% & $-0.28/-0.13$ & 3.02 / 2.80 & .1042 / .1096 & 2.99 / \textbf{1.91\%} \\
+    \bottomrule
+  \end{tabular}}
+
+  \vspace{5pt}
+  \resizebox{\textwidth}{!}{%
+  \begin{tabular}{@{}llrrrrrrrr@{}}
+    \toprule
+    \multicolumn{10}{@{}l}{\textbf{Part B: $n=2 \to 5$ Full-5 Recovery \& Disjoint Held-Out $k=3$ (15 Random 2-vs-3 Splits; Full-5 Bias/MAE [pp] \& Brier; HO3 LL/cell, TVD \& Brier)}} \\
+    \midrule
+    \textbf{Bench} & \textbf{Method ($n=2$)} & \textbf{$P$} & \textbf{Sec} & \textbf{F5 Bias \texttt{@5/\^{}5}} & \textbf{F5 MAE \texttt{@5/\^{}5}} & \textbf{F5 Brier \texttt{@5/\^{}5}} & \textbf{HO3 LL} & \textbf{HO3 TVD} & \textbf{HO3 Brier} \\
+    \midrule
+    \multirow{8}{*}{\texttt{TB2}}
+      & \texttt{LogitNormal\_IRT\_Post}         & 121 & 0.75 & $+0.67/-0.33$ & 2.54 / 2.45 & .0573 / .0500 & $-.6981$ & 1.33\% & .0908 / .0834 \\
+      & \texttt{Single\_BB\_IRT\_Global\_Post}  & 121 & 0.10 & \textbf{$+0.10/+0.02$} & 2.49 / 2.39 & .0573 / .0502 & $-.6957$ & \textbf{1.22\%} & .0903 / .0835 \\
+      & \texttt{Single\_BB\_IRT\_Task\_Post}    & 210 & 0.09 & $-0.56/+0.62$ & \textbf{2.48 / 2.38} & \textbf{.0564 / .0495} & \textbf{$-.6919$} & 1.37\% & \textbf{.0895 / .0825} \\
+      & \texttt{ModelOnly\_BetaMix\_K1\_Post}   &  64 & 0.09 & $+0.97/+0.83$ & 3.53 / 3.02 & .0779 / .0594 & $-.8134$ & 1.65\% & .1164 / .0966 \\
+      & \texttt{ModelOnly\_BetaMix\_K2\_Post}   & 160 & 3.77 & $+1.23/+0.90$ & 3.50 / 3.00 & .0779 / .0595 & $-.8135$ & 1.81\% & .1165 / .0966 \\
+      & \texttt{ModelOnly\_BetaMix\_K3\_Post}   & 256 & 8.82 & $+1.26/+0.95$ & 3.57 / 2.96 & .0780 / .0594 & $-.8137$ & 1.85\% & .1166 / .0965 \\
+      & \texttt{IRT\_BetaMix\_LocScale\_K2\_Post}& 124 & 1.71 & $+0.18/-0.05$ & 2.49 / 2.40 & .0580 / .0506 & $-.7045$ & \textbf{1.22\%} & .0914 / .0842 \\
+      & \texttt{IRT\_BetaMix\_LocScale\_K3\_Post}& 127 & 3.01 & $+0.36/-0.01$ & 2.50 / 2.42 & .0582 / .0513 & $-.7133$ & 1.27\% & .0919 / .0852 \\
+    \midrule
+    \multirow{8}{*}{\texttt{SWE-Py}}
+      & \texttt{LogitNormal\_IRT\_Post}         & 118 & 0.78 & $+0.49/-0.18$ & 2.68 / 3.02 & .0565 / .0587 & \textbf{$-.7012$} & 1.32\% & .0868 / .0917 \\
+      & \texttt{Single\_BB\_IRT\_Global\_Post}  & 118 & 0.09 & \textbf{$+0.01/+0.46$} & 2.75 / 2.96 & .0570 / .0589 & $-.7071$ & \textbf{1.28\%} & .0871 / .0925 \\
+      & \texttt{Single\_BB\_IRT\_Model\_Post}   & 141 & 0.09 & $-0.39/+0.92$ & \textbf{2.45 / 2.69} & \textbf{.0556 / .0582} & $-.7022$ & 1.40\% & \textbf{.0858 / .0916} \\
+      & \texttt{ModelOnly\_BetaMix\_K1\_Post}   &  46 & 0.06 & $+0.42/+0.90$ & 2.81 / 2.92 & .0673 / .0702 & $-.7961$ & 1.58\% & .1017 / .1088 \\
+      & \texttt{ModelOnly\_BetaMix\_K2\_Post}   & 115 & 2.43 & $+0.51/+0.72$ & 2.76 / 2.88 & .0672 / .0701 & $-.7967$ & 1.54\% & .1017 / .1087 \\
+      & \texttt{ModelOnly\_BetaMix\_K3\_Post}   & 184 & 5.96 & $+0.55/+0.80$ & 2.81 / 2.86 & .0673 / .0701 & $-.7975$ & 1.60\% & .1019 / .1087 \\
+      & \texttt{IRT\_BetaMix\_LocScale\_K2\_Post}& 121 & 1.24 & $-0.25/+0.23$ & 2.64 / 3.07 & .0583 / .0604 & $-.7266$ & 1.46\% & .0895 / .0938 \\
+      & \texttt{IRT\_BetaMix\_LocScale\_K3\_Post}& 124 & 2.36 & $-0.37/+0.15$ & 2.63 / 3.01 & .0584 / .0606 & $-.7245$ & 1.38\% & .0895 / .0939 \\
+    \midrule
+    \multirow{8}{*}{\texttt{SWE-Multi}}
+      & \texttt{LogitNormal\_IRT\_Post}         & 125 & 0.45 & $+1.07/-1.13$ & 2.70 / 3.17 & .0585 / .0578 & $-.7654$ & 2.08\% & .0906 / .0982 \\
+      & \texttt{Single\_BB\_IRT\_Global\_Post}  & 125 & 0.07 & $+0.54/-0.45$ & 2.69 / 3.00 & .0588 / .0578 & $-.7605$ & 1.96\% & .0908 / .0971 \\
+      & \texttt{Single\_BB\_IRT\_Model\_Post}   & 139 & 0.07 & \textbf{$+0.14/+0.14$} & \textbf{2.34 / 2.60} & \textbf{.0568 / .0568} & \textbf{$-.7530$} & \textbf{1.92\%} & \textbf{.0888 / .0957} \\
+      & \texttt{ModelOnly\_BetaMix\_K1\_Post}   &  28 & 0.04 & $+1.47/+0.23$ & 3.24 / 2.81 & .0712 / .0683 & $-.8429$ & 1.98\% & .1083 / .1084 \\
+      & \texttt{ModelOnly\_BetaMix\_K2\_Post}   &  70 & 1.56 & $+1.51/+0.08$ & 3.19 / 2.80 & .0711 / .0683 & $-.8439$ & 1.97\% & .1083 / .1085 \\
+      & \texttt{ModelOnly\_BetaMix\_K3\_Post}   & 112 & 3.43 & $+1.57/+0.16$ & 3.30 / 2.79 & .0713 / .0683 & $-.8448$ & 1.97\% & .1085 / .1085 \\
+      & \texttt{IRT\_BetaMix\_LocScale\_K2\_Post}& 128 & 1.11 & $+0.24/-0.93$ & 2.54 / 3.14 & .0582 / .0589 & $-.7826$ & 2.13\% & .0908 / .1009 \\
+      & \texttt{IRT\_BetaMix\_LocScale\_K3\_Post}& 131 & 2.21 & $+0.26/-0.95$ & 2.52 / 3.14 & .0580 / .0594 & $-.7891$ & 2.13\% & .0908 / .1019 \\
+    \bottomrule
+  \end{tabular}}
+\end{table}
+
+\begin{table}[ht]
+  \centering
+  \scriptsize
+  \setlength{\tabcolsep}{4pt}
+  \caption{\textbf{Strictly disjoint held-out $k=3$ extrapolation from $n_{\text{obs}}=2$ rollouts (15 random 2-vs-3 splits; zero trial overlap).} Chen (2021) unbiased is undefined for $k=3 > n_{\text{obs}}=2$.}
+  \label{tab:heldout3}
+  \begin{tabular}{@{}llrrrrrr@{}}
+    \toprule
+    \textbf{Benchmark} & \textbf{Method ($n=2$)} & \textbf{Bias \texttt{@3}} & \textbf{Bias \texttt{\^{}3}} & \textbf{MAE \texttt{@3}} & \textbf{MAE \texttt{\^{}3}} & \textbf{Brier \texttt{@3}} & \textbf{Brier \texttt{\^{}3}} \\
+    \midrule
+    \multirow{5}{*}{\texttt{TB2 terminus-2}}
+      & \texttt{Empirical Plug-in}  & $-6.68$\,pp & $+6.24$\,pp & .0678 & .0631 & .1326 & .1275 \\
+      & \texttt{Binomial IRT}       & $+3.85$\,pp & $-3.80$\,pp & .0463 & .0425 & .1042 & .0980 \\
+      & \texttt{Model-Only BB\_Post}& $+0.20$\,pp & $+0.15$\,pp & .0360 & .0325 & .1164 & .0966 \\
+      & \texttt{IRT BB\_Prior}      & $+0.19$\,pp & $-0.28$\,pp & .0313 & .0272 & .1013 & .0946 \\
+      & \texttt{IRT BB\_Post}       & \textbf{+0.09\,pp} & \textbf{$-$0.26\,pp} & \textbf{.0310} & \textbf{.0267} & \textbf{.0903} & \textbf{.0835} \\
+    \midrule
+    \multirow{5}{*}{\texttt{SWE-Py}}
+      & \texttt{Empirical Plug-in}  & $-6.13$\,pp & $+6.37$\,pp & .0621 & .0654 & .1193 & .1342 \\
+      & \texttt{Binomial IRT}       & $+4.51$\,pp & $-5.02$\,pp & .0491 & .0564 & .1099 & .1102 \\
+      & \texttt{Model-Only BB\_Post}& $+0.06$\,pp & $+0.31$\,pp & .0318 & .0340 & .1017 & .1088 \\
+      & \texttt{IRT BB\_Prior}      & $+0.10$\,pp & $-0.11$\,pp & .0325 & .0355 & .1045 & .1058 \\
+      & \texttt{IRT BB\_Post}       & \textbf{+0.04\,pp} & \textbf{+0.01\,pp} & \textbf{.0302} & \textbf{.0331} & \textbf{.0871} & \textbf{.0925} \\
+    \midrule
+    \multirow{5}{*}{\texttt{SWE-Multi}}
+      & \texttt{Empirical Plug-in}  & $-6.76$\,pp & $+6.71$\,pp & .0685 & .0677 & .1247 & .1360 \\
+      & \texttt{Binomial IRT}       & $+3.72$\,pp & $-4.32$\,pp & .0453 & .0503 & .1066 & .1168 \\
+      & \texttt{Model-Only BB\_Post}& $+0.37$\,pp & $-0.05$\,pp & \textbf{.0322} & .0332 & .1083 & .1084 \\
+      & \texttt{IRT BB\_Prior}      & $+0.20$\,pp & $-0.39$\,pp & .0340 & .0334 & .1038 & .1131 \\
+      & \texttt{IRT BB\_Post}       & \textbf{+0.15\,pp} & $-0.37$\,pp & .0329 & \textbf{.0325} & \textbf{.0908} & \textbf{.0971} \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\begin{table}[ht]
+  \centering
+  \scriptsize
+  \setlength{\tabcolsep}{4pt}
+  \caption{\textbf{Operating boundaries for 60\% rollout savings.} Part~A compares equal-budget 40\% strategies across 30 splits (including staggered 40\%$\times 5$ with our own zero-trial IRT imputation); Part~B maps the small-cohort limit ($M\in\{3,5,8,12\}$, 20 random cohorts).}
+  \label{tab:eq_budget_m}
+  \begin{tabular}{@{}llrrrr@{}}
+    \toprule
+    \multicolumn{6}{@{}l}{\textbf{Part A: Equal-Budget (40\% Total Rollouts) Strategy Showdown}} \\
+    \midrule
+    \textbf{Benchmark} & \textbf{40\%-Budget Strategy} & \textbf{MAE \texttt{@5}} & \textbf{MAE \texttt{\^{}5}} & \textbf{Spearman \texttt{@5 / \^{}5}} & \textbf{Cell Brier \texttt{@5 / \^{}5}} \\
+    \midrule
+    \multirow{3}{*}{\texttt{TB2}}
+      & \texttt{100\% tasks $\times n=2$ (IRT BB\_Post)}        & \textbf{2.54\,pp} & \textbf{2.40\,pp} & \textbf{0.977 / 0.961} & \textbf{0.057 / 0.051} \\
+      & \texttt{Staggered 40\% $\times n=5$ (IRT BB Impute)}  & 2.88\,pp          & 2.66\,pp          & 0.969 / 0.956          & 0.064 / 0.055 \\
+      & \texttt{Shared 40\% tasks $\times n=5$ (Empirical)}   & 4.94\,pp          & 3.66\,pp          & 0.956 / 0.958          & 0.139 / 0.086 \\
+    \midrule
+    \multirow{3}{*}{\texttt{SWE-Py}}
+      & \texttt{100\% tasks $\times n=2$ (IRT BB\_Post)}        & \textbf{2.75\,pp} & \textbf{2.88\,pp} & \textbf{0.879 / 0.957} & \textbf{0.057 / 0.059} \\
+      & \texttt{Staggered 40\% $\times n=5$ (IRT BB Impute)}  & 3.11\,pp          & 3.35\,pp          & 0.859 / 0.937          & 0.067 / 0.067 \\
+      & \texttt{Shared 40\% tasks $\times n=5$ (Empirical)}   & 4.26\,pp          & 3.99\,pp          & 0.868 / 0.943          & 0.129 / 0.127 \\
+    \midrule
+    \multirow{3}{*}{\texttt{SWE-Multi}}
+      & \texttt{100\% tasks $\times n=2$ (IRT BB\_Post)}        & \textbf{2.48\,pp} & \textbf{2.98\,pp} & 0.939 / \textbf{0.976} & \textbf{0.058 / 0.057} \\
+      & \texttt{Staggered 40\% $\times n=5$ (IRT BB Impute)}  & 2.68\,pp          & 3.13\,pp          & 0.938 / 0.966          & 0.069 / 0.073 \\
+      & \texttt{Shared 40\% tasks $\times n=5$ (Empirical)}   & 4.49\,pp          & 4.07\,pp          & \textbf{0.956} / 0.958 & 0.129 / 0.114 \\
+    \bottomrule
+  \end{tabular}
+
+  \vspace{5pt}
+  \begin{tabular}{@{}lrrrr@{}}
+    \toprule
+    \multicolumn{5}{@{}l}{\textbf{Part B: Small-Cohort Limit ($M$ Models, $n=2\to 5$ Full-5 Avg.\ MAE)}} \\
+    \midrule
+    \textbf{Cohort Size} & \textbf{$\hat{\rho}$ (SD)} & \textbf{Emp.\ Plug-in} & \textbf{Binomial IRT} & \textbf{IRT BB\_Post} \\
+    \midrule
+    \texttt{TB2} $M=3$   & 0.038 (0.070) & 10.30\,pp & 3.36\,pp & \textbf{3.29\,pp} \\
+    \texttt{TB2} $M=5$   & 0.085 (0.073) &  9.29\,pp & 3.62\,pp & \textbf{2.76\,pp} \\
+    \texttt{TB2} $M=8$   & 0.133 (0.059) &  9.21\,pp & 4.30\,pp & \textbf{2.50\,pp} \\
+    \texttt{SWE-Py} $M=3$  & 0.080 (0.082) &  9.48\,pp & 3.78\,pp & \textbf{2.93\,pp} \\
+    \texttt{SWE-Py} $M=5$  & 0.200 (0.094) &  9.27\,pp & 4.95\,pp & \textbf{2.96\,pp} \\
+    \texttt{SWE-Py} $M=12$ & 0.254 (0.052) &  9.46\,pp & 5.87\,pp & \textbf{2.74\,pp} \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\begin{table}[ht]
+  \centering
+  \scriptsize
+  \setlength{\tabcolsep}{3.0pt}
+  \caption{\textbf{Config-selection sensitivity audit on \texttt{SWE-Py} and \texttt{SWE-Multi} (15 random $n=2\to 5$ splits).} All three headline models in Section~\ref{sec:intro} (plus \texttt{claude-opus-5} in Table~\ref{tab:um_cis}) have exactly one configuration; replacing the 4 multi-config \texttt{SWE-Py} models with their worst/alternative config or dropping them completely leaves $\hat{\rho}$ and MAE invariant.}
+  \label{tab:cfg_sens}
+  \begin{tabular}{@{}llrrrrr@{}}
+    \toprule
+    \textbf{Corpus} & \textbf{Config Selection Variant} & \textbf{$M$} & \textbf{$\hat{\rho}_{\text{MLE}}$} & \textbf{Plug-in MAE \texttt{@5/\^{}5}} & \textbf{BB\_Post MAE \texttt{@5/\^{}5}} & \textbf{BB Brier \texttt{@5/\^{}5}} \\
+    \midrule
+    \multirow{3}{*}{\texttt{SWE-Py}}
+      & Main (best cfg; 19/23 single-cfg)         & 23 & 0.280 & 8.88 / 9.80\,pp & 2.73 / 2.89\,pp & .0570 / .0589 \\
+      & Worst / alternative cfg for 4 multi-cfg   & 23 & 0.283 & 8.61 / 9.72\,pp & \textbf{2.52 / 2.63\,pp} & .0547 / .0585 \\
+      & Strictly single-cfg models only (0 choice)& 19 & 0.286 & 8.92 / 9.77\,pp & 2.82 / 2.64\,pp & .0587 / .0592 \\
+    \midrule
+    \multirow{2}{*}{\texttt{SWE-Multi}}
+      & Main (12/14 single-cfg)                   & 14 & 0.248 & 9.37 / 9.85\,pp & 2.43 / 2.98\,pp & .0584 / .0572 \\
+      & Strictly \texttt{swelike}-only (0 choice) & 13 & 0.234 & 9.50 / 10.14\,pp& \textbf{2.43 / 2.85\,pp} & .0580 / .0569 \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\begin{table}[ht]
+  \centering
+  \scriptsize
+  \setlength{\tabcolsep}{3.5pt}
+  \caption{\textbf{Recovery of the three Table~\ref{tab:leaderboard_redesign} headline models from $n=2$ rollouts on \texttt{SWE-Py} (30 random 2-vs-3 splits; mean $\pm$ SD).} Single-scalar \texttt{IRT BB\_Global\_Post} shrinks outlier models toward the global mean (compressing the $+13.7$\,pp \texttt{gpt-5.6-sol} minus \texttt{glm-5.2} \texttt{pass\^{}5} gap to $+3.5$\,pp; \texttt{LogitNormal\_IRT\_Post} gives $+3.3\pm 2.6$\,pp and \texttt{IRT\_BetaMix\_LocScale\_K2} gives $+3.5\pm 2.6$\,pp), whereas adding per-model overdispersion $\rho_m$ (\texttt{IRT BB\_Model\_Post}, ridge $\lambda_u=2.0$) recovers $+8.9$\,pp (roughly two-thirds of the extreme contrast) and \texttt{Model-Only BB\_Post} recovers $+12.5$\,pp (at higher cell Brier), both with $100\%$ correct sign ($30/30$ splits; per-model $K=2, 3$ Beta mixtures give $+12.3\pm 4.8$\,pp and $+12.2\pm 4.7$\,pp, adding zero gain over $K=1$ at $n=2$).}
+  \label{tab:headline_n2}
+  \resizebox{\textwidth}{!}{%
+  \begin{tabular}{@{}lrrrrr@{}}
+    \toprule
+    \textbf{Estimator ($n=2 \to 5$)} & \textbf{\texttt{gpt-5.6-sol} (\texttt{\^{}5 / @5})} & \textbf{\texttt{glm-5.2} (\texttt{\^{}5 / @5})} & \textbf{\texttt{minimax-m3} (\texttt{\^{}5 / @5})} & \textbf{Gap (\texttt{gpt$-$glm \^{}5})} & \textbf{Sign OK} \\
+    \midrule
+    \textbf{Observed Truth ($n=5$)}     & \textbf{48.4\% / 61.1\%} & \textbf{34.7\% / 76.8\%} & \textbf{25.3\% / 73.7\%} & \textbf{+13.7\,pp} & --- \\
+    \midrule
+    \texttt{Empirical Plug-in ($n=2$)}  & 52.4$\pm$1.9 / 58.9$\pm$1.3 & 46.9$\pm$2.3 / 64.9$\pm$2.2 & 39.7$\pm$3.2 / 61.9$\pm$2.6 & $+5.5 \pm 2.9$\,pp & 93.3\% \\
+    \texttt{IRT BB\_Global\_Post}       & 41.5$\pm$2.0 / 69.0$\pm$1.3 & 38.0$\pm$2.2 / 72.5$\pm$1.7 & 30.4$\pm$3.1 / 69.8$\pm$2.2 & $+3.5 \pm 2.6$\,pp & 90.0\% \\
+    \texttt{IRT BB\_Model\_Post}        & 46.1$\pm$2.8 / 64.9$\pm$1.9 & 37.1$\pm$2.8 / 73.2$\pm$2.3 & 29.0$\pm$3.6 / 70.9$\pm$2.5 & $+8.9 \pm 3.9$\,pp & \textbf{100.0\%} \\
+    \texttt{Model-Only BB\_Post}        & \textbf{48.4}$\pm$2.9 / \textbf{62.8}$\pm$2.0 & \textbf{35.9}$\pm$4.0 / \textbf{75.1}$\pm$3.6 & \textbf{26.7}$\pm$5.1 / \textbf{74.8}$\pm$4.4 & \textbf{+12.5 $\pm$ 4.8\,pp} & \textbf{100.0\%} \\
+    \bottomrule
+  \end{tabular}}
+\end{table}
+
+\begin{table}[ht]
+  \centering
+  \scriptsize
+  \setlength{\tabcolsep}{3.0pt}
+  \caption{\textbf{Full $n\in\{2,3,4,5\}$ cost--accuracy ladder (Part~A, 15 splits) and offline task-cluster bootstrap 95\% CI coverage at $n=2$ (Part~B, zero extra LLM rollouts, 10 splits $\times$ 100 CPU refits).} \emph{Part~A:} Structured \texttt{BB\_Post} (\texttt{BB\_Task} on \texttt{TB2}; \texttt{BB\_Model} on \texttt{SWE-Py}/\texttt{SWE-Multi}) tracks a smooth cost--accuracy frontier down to $0.00$\,pp at $n=5$, whereas naive plug-in ($1-(1-\hat{p})^5, \hat{p}^5$) retains $3.6$--$4.1$\,pp Jensen bias even at $n=5$. \emph{Part~B:} Naive plug-in conditional CIs under-cover true Full-5 scores and all $\binom{M}{2}$ pairwise contrasts ($75.5\%$--$87.2\%$), whereas offline task-cluster bootstrap refitting purely on the collected $n=2$ matrix (7--20\,s CPU, zero extra LLM calls) restores near-nominal 95\% pairwise coverage under \texttt{IRT BB\_Model\_Post} ($93.6\%$--$97.5\%$) while keeping pairwise half-widths $18\%$--$28\%$ tighter than \texttt{Model-Only BB\_Post}.}
+  \label{tab:cost_ladder_boot}
+  \resizebox{\textwidth}{!}{%
+  \begin{tabular}{@{}llrrrrrr@{}}
+    \toprule
+    \multicolumn{8}{@{}l}{\textbf{Part A: Uniform Rollout Cost--Accuracy Ladder ($n\in\{2,3,4,5\}$; Full-5 Leaderboard MAE \texttt{@5/\^{}5} [pp] and Cell Brier \texttt{@5/\^{}5})}} \\
+    \midrule
+    \textbf{Bench} & \textbf{Budget ($n$)} & \textbf{Plug-in MAE} & \textbf{BB-Global MAE} & \textbf{BB-Global Brier} & \textbf{BB-Model MAE} & \textbf{BB-Task MAE} & \textbf{Struct.\ Brier} \\
+    \midrule
+    \multirow{4}{*}{\texttt{TB2}}
+      & $n=2$ (40\%)  & 9.78 / 9.21 & 2.49 / 2.39 & .0573 / .0502 & 2.54 / 2.52 & \textbf{2.48 / 2.38} & \textbf{.0564 / .0495} \\
+      & $n=3$ (60\%)  & 6.71 / 6.27 & 1.93 / 1.77 & .0377 / .0331 & 1.95 / 1.80 & \textbf{1.89 / 1.76} & \textbf{.0372 / .0326} \\
+      & $n=4$ (80\%)  & 4.94 / 4.79 & 1.21 / 1.18 & .0176 / .0169 & 1.22 / 1.14 & \textbf{1.19 / 1.16} & \textbf{.0174 / .0168} \\
+      & $n=5$ (100\%) & 4.00 / 3.83 & 0.00 / 0.00 & .0000 / .0000 & 0.00 / 0.00 & 0.00 / 0.00 & .0000 / .0000 \\
+    \midrule
+    \multirow{4}{*}{\texttt{SWE-Py}}
+      & $n=2$ (40\%)  & 8.84 / 9.78 & 2.75 / 2.96 & .0570 / .0589 & \textbf{2.45 / 2.69} & 2.78 / 3.00 & \textbf{.0556 / .0582} \\
+      & $n=3$ (60\%)  & 5.94 / 6.70 & 1.84 / 2.18 & .0354 / .0380 & \textbf{1.50 / 1.87} & 1.83 / 2.18 & \textbf{.0342 / .0374} \\
+      & $n=4$ (80\%)  & 4.50 / 5.04 & 1.26 / 1.19 & .0172 / .0177 & \textbf{1.06 / 1.11} & 1.23 / 1.18 & \textbf{.0167 / .0176} \\
+      & $n=5$ (100\%) & 3.60 / 4.10 & 0.00 / 0.00 & .0000 / .0000 & 0.00 / 0.00 & 0.00 / 0.00 & .0000 / .0000 \\
+    \midrule
+    \multirow{4}{*}{\texttt{SWE-Multi}}
+      & $n=2$ (40\%)  & 9.31 / 9.94 & 2.69 / 3.00 & .0588 / .0578 & \textbf{2.34 / 2.60} & 2.60 / 2.96 & \textbf{.0568 / .0568} \\
+      & $n=3$ (60\%)  & 6.34 / 6.71 & 1.72 / 2.02 & .0371 / .0358 & \textbf{1.42 / 1.78} & 1.67 / 2.04 & \textbf{.0357 / .0353} \\
+      & $n=4$ (80\%)  & 4.59 / 5.01 & 1.07 / 1.22 & .0165 / .0169 & \textbf{0.94 / 1.08} & 1.03 / 1.22 & \textbf{.0160 / .0167} \\
+      & $n=5$ (100\%) & 3.64 / 4.00 & 0.00 / 0.00 & .0000 / .0000 & 0.00 / 0.00 & 0.00 / 0.00 & .0000 / .0000 \\
+    \bottomrule
+  \end{tabular}}
+
+  \vspace{5pt}
+  \resizebox{\textwidth}{!}{%
+  \begin{tabular}{@{}llrrrrr@{}}
+    \toprule
+    \multicolumn{7}{@{}l}{\textbf{Part B: Empirical 95\% CI Coverage at $n=2$ (Zero Extra LLM Rollouts; Naive Cond.\ CI vs.\ Offline Task-Cluster Bootstrap)}} \\
+    \midrule
+    \textbf{Bench (Pairs)} & \textbf{Estimator ($n=2$)} & \textbf{CPU (s)} & \textbf{Naive Model Cov \texttt{@5/\^{}5}} & \textbf{Boot Model Cov \texttt{@5/\^{}5}} & \textbf{Naive Pair Cov \texttt{@5/\^{}5}} & \textbf{Boot Pair Cov (HW pp)} \\
+    \midrule
+    \multirow{3}{*}{\shortstack[l]{\texttt{TB2}\\(496 pairs)}}
+      & \texttt{IRT BB\_Global\_Post} & 10.0 & 87.2 / 84.1\% & 98.8 / 92.8\% & 87.1 / 84.0\% & 95.8 / 90.9\% (9.6 / 8.1) \\
+      & \texttt{IRT BB\_Model\_Post}  & 19.6 & 86.6 / 82.8\% & 98.4 / 94.4\% & 86.4 / 84.6\% & \textbf{97.5 / 94.4\%} (10.6 / 9.2) \\
+      & \texttt{Model-Only BB\_Post}  &  3.3 & 82.5 / 80.6\% & 99.1 / 93.8\% & 82.4 / 80.4\% & 97.4 / 96.0\% (14.7 / 11.4) \\
+    \midrule
+    \multirow{3}{*}{\shortstack[l]{\texttt{SWE-Py}\\(253 pairs)}}
+      & \texttt{IRT BB\_Global\_Post} &  8.7 & 77.4 / 76.5\% & 97.0 / 98.7\% & 75.5 / 78.9\% & 83.8 / 91.1\% (7.8 / 8.7) \\
+      & \texttt{IRT BB\_Model\_Post}  & 17.5 & 83.0 / 82.2\% & 100.0 / 99.1\% & 81.0 / 84.2\% & \textbf{93.6 / 96.3\%} (9.1 / 9.9) \\
+      & \texttt{Model-Only BB\_Post}  &  2.3 & 83.5 / 85.7\% & 99.6 / 99.1\% & 83.8 / 85.6\% & 97.0 / 98.1\% (12.1 / 12.1) \\
+    \midrule
+    \multirow{3}{*}{\shortstack[l]{\texttt{SWE-Multi}\\(91 pairs)}}
+      & \texttt{IRT BB\_Global\_Post} &  7.2 & 80.0 / 78.6\% & 97.9 / 96.4\% & 76.4 / 78.1\% & 86.9 / 90.4\% (7.4 / 8.3) \\
+      & \texttt{IRT BB\_Model\_Post}  & 14.3 & 88.6 / 81.4\% & 98.6 / 98.6\% & 85.6 / 83.7\% & \textbf{95.4 / 96.0\%} (8.7 / 9.4) \\
+      & \texttt{Model-Only BB\_Post}  &  1.3 & 83.6 / 81.4\% & 99.3 / 97.9\% & 84.6 / 83.8\% & 97.1 / 98.0\% (11.8 / 11.4) \\
+    \bottomrule
+  \end{tabular}}
+\end{table}
+
+\clearpage
+% =============================================================================
+\section{Complete Adaptive Retesting (Full-5 \& Future-5) and Count-Matrix Calibration Tables}
+\label{app:m24_m25}
+% =============================================================================
+
+Tables~\ref{tab:m24_full}--\ref{tab:future5} report the complete adaptive retesting metrics for real Full-5 archive completion, 100\% real-data strictly disjoint future rollouts ($\{1,2\}\to\{3\}\to\{4,5\}$), and independent future-5 deployment under both calibrated Beta-Binomial and misspecified non-Beta DGPs (Section~\ref{sec:payoff_adaptive}); Table~\ref{tab:m25_full} documents the count-matrix null-calibration corollary.
+
+\begin{table}[ht]
+  \centering
+  \scriptsize
+  \setlength{\tabcolsep}{3.2pt}
+  \caption{\textbf{Full adaptive retesting comparison across all three benchmarks (15 splits; $q=20\%$ gives $n_{\text{avg}}=2.6$, $q=30\%$ gives $n_{\text{avg}}=2.9$).} Also shows held-out $k=3$ predictive TVD ($7.7\%$--$10.1\%$ Binomial $\to$ $0.47\%$--$0.57\%$ BB).}
+  \label{tab:m24_full}
+  \resizebox{\textwidth}{!}{%
+  \begin{tabular}{@{}llrrrrrr|rrrr@{}}
+    \toprule
+    & & \multicolumn{6}{c|}{\textbf{$q=20\%$ Upgraded ($n_{\text{avg}}=2.6$, $-48\%$ cost vs.\ $n=5$)}} & \multicolumn{4}{c}{\textbf{$q=30\%$ Upgraded ($n_{\text{avg}}=2.9$, $-42\%$ cost)}} \\
+    \textbf{Bench (Held-Out $k=3$ TVD)} & \textbf{Policy} & \textbf{Brier \texttt{@5}} & \textbf{Brier \texttt{\^{}5}} & \textbf{MAE \texttt{@5}} & \textbf{MAE \texttt{\^{}5}} & \textbf{MSE \texttt{@1}} & \textbf{MAE \texttt{@1}} & \textbf{Brier \texttt{@5}} & \textbf{Brier \texttt{\^{}5}} & \textbf{MAE \texttt{@5/\^{}5}} & \textbf{MSE \texttt{@1}} \\
+    \midrule
+    \multirow{5}{*}{\shortstack[l]{\textbf{TB2}\\Bin 7.70\% $\to$ \textbf{0.53\%}}}
+      & \texttt{Random}              & .0449 & .0405 & 2.20 & 1.99 & .0136 & 1.16 & .0394 & .0353 & 2.06 / 1.79 & .0118 \\
+      & \texttt{Task Flaky (1$-$ICC)}& .0473 & .0454 & 2.29 & 2.19 & .0148 & 1.21 & .0418 & .0384 & 2.09 / 1.87 & .0124 \\
+      & \texttt{Naive Split ($k_2=1$)}& .0549 & .0489 & 2.49 & 2.35 & .0103 & 1.06 & .0476 & .0426 & 2.27 / 2.14 & .0089 \\
+      & \texttt{BB\_RelUncert}       & \textbf{.0336} & \textbf{.0255} & 1.88 & 1.51 & .0116 & 1.05 & .0226 & \textbf{.0157} & 1.51 / \textbf{1.09} & .0094 \\
+      & \texttt{BB\_Joint\_Uncert}   & .0339 & .0258 & \textbf{1.86} & \textbf{1.43} & \textbf{.0108}$^\star$ & \textbf{1.00} & \textbf{.0223} & .0164 & \textbf{1.47} / 1.10 & \textbf{.0088} \\
+    \midrule
+    \multirow{5}{*}{\shortstack[l]{\textbf{SWE-Py}\\Bin 10.1\% $\to$ \textbf{0.47\%}}}
+      & \texttt{Random}              & .0449 & .0457 & 2.29 & 2.58 & .0138 & 1.06 & .0390 & .0403 & 2.11 / 2.31 & .0121 \\
+      & \texttt{Task Flaky (1$-$ICC)}& .0465 & .0500 & 2.30 & 2.66 & .0146 & 1.07 & .0415 & .0447 & 2.18 / 2.45 & .0128 \\
+      & \texttt{Naive Split ($k_2=1$)}& .0536 & .0553 & 2.65 & 2.81 & .0107 & 0.97 & .0472 & .0483 & 2.38 / 2.57 & .0094 \\
+      & \texttt{BB\_RelUncert}       & .0316 & \textbf{.0359} & 1.99 & \textbf{2.06} & .0117 & 0.94 & .0225 & \textbf{.0255} & 1.60 / \textbf{1.64} & .0096 \\
+      & \texttt{BB\_Joint\_Uncert}   & \textbf{.0301} & .0370 & \textbf{1.88} & 2.08 & .0109 & \textbf{0.90} & \textbf{.0217} & .0261 & \textbf{1.58} / 1.65 & \textbf{.0093} \\
+    \midrule
+    \multirow{5}{*}{\shortstack[l]{\textbf{SWE-Multi}\\Bin 8.63\% $\to$ \textbf{0.57\%}}}
+      & \texttt{Random}              & .0459 & .0457 & 2.23 & 2.43 & .0156 & 1.07 & .0401 & .0403 & 2.04 / 2.21 & .0137 \\
+      & \texttt{Task Flaky (1$-$ICC)}& .0492 & .0483 & 2.38 & 2.68 & .0161 & 1.12 & .0436 & .0434 & 2.22 / 2.45 & .0143 \\
+      & \texttt{Naive Split ($k_2=1$)}& .0557 & .0551 & 2.53 & 2.87 & .0123 & 1.01 & .0489 & .0483 & 2.29 / 2.53 & .0108 \\
+      & \texttt{BB\_RelUncert}       & .0340 & \textbf{.0310} & 1.56 & \textbf{1.87} & .0132 & \textbf{0.95} & .0236 & \textbf{.0199} & 1.22 / \textbf{1.25} & .0107 \\
+      & \texttt{BB\_Joint\_Uncert}   & \textbf{.0304} & .0330 & \textbf{1.37} & 2.01 & \textbf{.0121} & \textbf{0.95} & \textbf{.0209} & .0216 & \textbf{1.08} / 1.37 & \textbf{.0099} \\
+    \bottomrule
+  \end{tabular}}
+  \vspace{2pt}
+  {\raggedright \scriptsize $^\star$At $q=20\%$, dedicated \texttt{BB\_VarP\_Mean} achieves even lower \texttt{pass@1} MSE ($.0093 / .0095 / .0111$); MAE columns in pp. \par}
+\end{table}
+
+\begin{table}[ht]
+  \centering
+  \scriptsize
+  \setlength{\tabcolsep}{3.2pt}
+  \caption{\textbf{100\% real-data strictly disjoint future adaptive retesting ($\{1,2\} \to$ upgrade $q=30\%$ to observe $\{3\} \to$ evaluate on untouched real rollouts $\{4,5\}$; 30 random permutations per benchmark).} Zero trial overlap and zero parametric simulation assumptions. ``\% Full-$n=3$ Gain'' measures the fraction of the full-$n=3$ future Brier reduction captured using only $30\%$ extra rollouts ($n_{\text{avg}}=2.3$; random allocation captures $\approx 30\%$). Exact one-step Beta-Binomial expected variance reduction (\texttt{BB\_FutureRel2}) captures $51\%$--$74\%$ of the full-$n=3$ gain, wins $93\%$--$100\%$ of splits over random, and beats \texttt{Naive Split} on both future reliability Brier and future \texttt{pass@1} MSE across all three real benchmarks.}
+  \label{tab:real_disjoint_fut2}
+  \resizebox{\textwidth}{!}{%
+  \begin{tabular}{@{}llrrrrrr@{}}
+    \toprule
+    \textbf{Real Benchmark} & \textbf{Policy ($q=30\%$, $n_{\text{avg}}=2.3$)} & \textbf{Future Brier \texttt{@2 / \^{}2}} & \textbf{Avg Brier} & \textbf{\% Full-$n=3$ Gain} & \textbf{Win vs.\ Rand} & \textbf{Paired $t$} & \textbf{Future MSE \texttt{@1}} \\
+    \midrule
+    \multirow{4}{*}{\shortstack[l]{\textbf{TB2}\\($N=2{,}660$)}}
+      & \texttt{Random}               & .0934 / .0893 & .09135 & 30.0\% & ---    & ---     & .06036 \\
+      & \texttt{Task Flaky (1$-$ICC)} & .0937 / .0896 & .09168 & 20.8\% & 30.0\% & $+3.31$ & .06064 \\
+      & \texttt{Naive Split ($k_2=1$)}& .0932 / .0882 & .09069 & 48.2\% & 90.0\% & $-7.48$ & .05974 \\
+      & \texttt{BB\_FutureRel2 (EVR)} & \textbf{.0922 / .0879} & \textbf{.09003} & \textbf{66.6\%} & \textbf{100.0\%} & \textbf{$-$12.55} & \textbf{.05905} \\
+    \midrule
+    \multirow{4}{*}{\shortstack[l]{\textbf{SWE-Py}\\($N=2{,}181$)}}
+      & \texttt{Random}               & .0885 / .0941 & .09130 & 30.1\% & ---    & ---     & .06069 \\
+      & \texttt{Task Flaky (1$-$ICC)} & .0885 / .0943 & .09140 & 28.0\% & 46.7\% & $+0.87$ & .06075 \\
+      & \texttt{Naive Split ($k_2=1$)}& .0877 / .0935 & .09060 & 44.8\% & 86.7\% & $-5.57$ & .05994 \\
+      & \texttt{BB\_FutureRel2 (EVR)} & \textbf{.0861 / .0923} & \textbf{.08920} & \textbf{74.2\%} & \textbf{100.0\%} & \textbf{$-$15.22} & \textbf{.05865} \\
+    \midrule
+    \multirow{4}{*}{\shortstack[l]{\textbf{SWE-Multi}\\($N=1{,}554$)}}
+      & \texttt{Random}               & .0981 / .1004 & .09926 & 31.4\% & ---    & ---     & .06725 \\
+      & \texttt{Task Flaky (1$-$ICC)} & .0987 / .1006 & .09961 & 24.3\% & 30.0\% & $+3.73$ & .06759 \\
+      & \texttt{Naive Split ($k_2=1$)}& .0984 / .1002 & .09934 & 29.8\% & 43.3\% & $+0.64$ & .06728 \\
+      & \texttt{BB\_FutureRel2 (EVR)} & \textbf{.0968 / .0998} & \textbf{.09829} & \textbf{51.4\%} & \textbf{93.3\%} & \textbf{$-$6.97} & \textbf{.06626} \\
+    \bottomrule
+  \end{tabular}}
+\end{table}
+
+\begin{table}[ht]
+  \centering
+  \scriptsize
+  \setlength{\tabcolsep}{3.0pt}
+  \caption{\textbf{Strictly independent future-5 deployment adaptive retesting across both calibrated Beta-Binomial and misspecified non-Beta DGPs (20 replicates each, $q=30\%$, $n_{\text{avg}}=2.9$).} Targets are true latent future reliability ($1-(1-P)^5$, $P^5$) and freshly sampled disjoint future 5-trial outcomes (zero trial overlap). Crucially, Parts~B--C generate $P_{m,t}$ without any Beta distribution (Logit-Normal mixtures matched to $\hat{\rho} \approx 0.21$--$0.27$ and nonparametric 3-component discrete mixtures), yet fit a misspecified Beta-Binomial model on $n=2$: \texttt{Naive Split ($k_2=1$)} still loses to random under every DGP, whereas Beta-Binomial posterior variance (\texttt{BB\_FutureRel} / \texttt{BB\_Joint\_Future}) outperforms all baselines on future reliability metrics.}
+  \label{tab:future5}
+  \resizebox{\textwidth}{!}{%
+  \begin{tabular}{@{}llrrrr@{}}
+    \toprule
+    \textbf{DGP Regime} & \textbf{Policy ($q=30\%$)} & \textbf{Latent MSE \texttt{@5 / \^{}5}} & \textbf{vs.\ Random} & \textbf{Disjoint Future Brier \texttt{@5 / \^{}5}} & \textbf{Latent MSE ($P$)} \\
+    \midrule
+    \multicolumn{6}{@{}l}{\textbf{Part A: Calibrated Beta-Binomial DGP}} \\
+    \midrule
+    \multirow{5}{*}{\shortstack[l]{\textbf{TB2-Calibrated}\\($\rho=0.223$)}}
+      & \texttt{Random}               & .0303 / .0293 &  $0.0\%$ & .0950 / .0917 & .0215 \\
+      & \texttt{Task Flaky (1$-$ICC)} & .0304 / .0296 & $+0.4\%$ & .0949 / .0919 & .0216 \\
+      & \texttt{Naive Split ($k_2=1$)}& .0311 / .0298 & $+2.1\%$ & .0959 / .0923 & \textbf{.0204} \\
+      & \texttt{BB\_Joint\_Future}    & .0296 / .0286 & $-2.4\%$ & .0945 / .0909 & .0211 \\
+      & \texttt{BB\_FutureRel}        & \textbf{.0291 / .0279} & \textbf{$-$4.6\%} & \textbf{.0937 / .0902} & .0219 \\
+    \midrule
+    \multirow{5}{*}{\shortstack[l]{\textbf{SWE-Py-Calibrated}\\($\rho=0.274$)}}
+      & \texttt{Random}               & .0331 / .0335 &  $0.0\%$ & .0961 / .0952 & .0240 \\
+      & \texttt{Task Flaky (1$-$ICC)} & .0333 / .0338 & $+1.0\%$ & .0965 / .0954 & .0242 \\
+      & \texttt{Naive Split ($k_2=1$)}& .0337 / .0342 & $+2.1\%$ & .0968 / .0957 & \textbf{.0225} \\
+      & \texttt{BB\_Joint\_Future}    & .0324 / .0326 & $-2.3\%$ & .0952 / .0938 & .0232 \\
+      & \texttt{BB\_FutureRel}        & \textbf{.0317 / .0317} & \textbf{$-$4.7\%} & \textbf{.0946 / .0930} & .0243 \\
+    \midrule
+    \multicolumn{6}{@{}l}{\textbf{Part B: Misspecified Logit-Normal Binomial Mixture (Zero Beta Prior)}} \\
+    \midrule
+    \multirow{4}{*}{\shortstack[l]{\textbf{Logit-Normal TB2}\\(fitted $\hat{\rho}=0.214$)}}
+      & \texttt{Random}               & .0293 / .0302 &  $0.0\%$ & .1055 / .1083 & .0252 \\
+      & \texttt{Naive Split ($k_2=1$)}& .0296 / .0306 & $+1.2\%$ & .1058 / .1088 & \textbf{.0237} \\
+      & \texttt{BB\_Joint\_Future}    & \textbf{.0286 / .0296} & $-2.2\%$ & \textbf{.1047 / .1077} & .0251 \\
+      & \texttt{BB\_FutureRel}        & \textbf{.0286 / .0296} & \textbf{$-$2.2\%} & .1048 / .1078 & .0261 \\
+    \midrule
+    \multirow{4}{*}{\shortstack[l]{\textbf{Logit-Normal SWE-Py}\\(fitted $\hat{\rho}=0.269$)}}
+      & \texttt{Random}               & .0356 / .0351 &  $0.0\%$ & .1126 / .1121 & .0284 \\
+      & \texttt{Naive Split ($k_2=1$)}& .0359 / .0354 & $+0.8\%$ & .1125 / .1123 & \textbf{.0263} \\
+      & \texttt{BB\_Joint\_Future}    & \textbf{.0347 / .0341} & \textbf{$-$2.6\%} & \textbf{.1116 / .1110} & .0280 \\
+      & \texttt{BB\_FutureRel}        & .0348 / .0345 & $-1.9\%$ & .1121 / .1115 & .0295 \\
+    \midrule
+    \multicolumn{6}{@{}l}{\textbf{Part C: Misspecified Nonparametric 3-Component Discrete Mixture (Zero Beta Prior)}} \\
+    \midrule
+    \multirow{4}{*}{\shortstack[l]{\textbf{NonParam TB2}\\(fitted $\hat{\rho}=0.311$)}}
+      & \texttt{Random}               & .0553 / .0517 &  $0.0\%$ & .1218 / .1095 & .0248 \\
+      & \texttt{Naive Split ($k_2=1$)}& .0585 / .0549 & $+6.0\%$ & .1252 / .1129 & .0264 \\
+      & \texttt{BB\_Joint\_Future}    & \textbf{.0500 / .0463} & \textbf{$-$10.0\%} & \textbf{.1170 / .1040} & \textbf{.0211} \\
+      & \texttt{BB\_FutureRel}        & .0527 / .0496 & $-4.4\%$ & .1196 / .1077 & .0252 \\
+    \midrule
+    \multirow{4}{*}{\shortstack[l]{\textbf{NonParam SWE-Py}\\(fitted $\hat{\rho}=0.383$)}}
+      & \texttt{Random}               & .0541 / .0539 &  $0.0\%$ & .1115 / .1115 & .0248 \\
+      & \texttt{Naive Split ($k_2=1$)}& .0571 / .0565 & $+5.2\%$ & .1144 / .1138 & .0259 \\
+      & \texttt{BB\_Joint\_Future}    & \textbf{.0474 / .0469} & \textbf{$-$12.7\%} & \textbf{.1045 / .1042} & \textbf{.0185} \\
+      & \texttt{BB\_FutureRel}        & .0491 / .0486 & $-9.6\%$ & .1065 / .1059 & .0230 \\
+    \bottomrule
+  \end{tabular}}
+\end{table}
+
+\begin{table}[ht]
+  \centering
+  \scriptsize
+  \setlength{\tabcolsep}{2.8pt}
+  \caption{\textbf{Count-matrix null-distribution calibration and anomaly detection: Binomial vs.\ Beta-Binomial across all three benchmarks.} Part~A tests archive-level detection across 30 benchmark-derived sub-archives per regime (disjoint clean reference half); Part~B tests 5-fold OOF cell calibration (nominal $p<0.01$) and 5\% silent label-flip localization.}
+  \label{tab:m25_full}
+  \begin{tabular}{@{}lrrrrrr@{}}
+    \toprule
+    \multicolumn{7}{@{}l}{\textbf{Part A: Archive-Level Count-Matrix Check (30 Sub-Archives per Regime)}} \\
+    \midrule
+    \textbf{Benchmark} & \textbf{Ref $\hat{\rho}$ [99\% Band]} & \textbf{Bin FP} & \textbf{BB FP} & \textbf{Dup 35\% TPR} & \textbf{Noise 50\% TPR} & \textbf{Dup/Noise $\hat{\rho}$} \\
+    \midrule
+    \texttt{TB2}       & 0.204 $[0.132, 0.277]$ & 100.0\% & \textbf{3.3\%} & \textbf{100.0\%} (up) & \textbf{100.0\%} (dn) & 0.502 / 0.098 \\
+    \texttt{SWE-Py}    & 0.282 $[0.165, 0.399]$ & 100.0\% & \textbf{0.0\%} & \textbf{100.0\%} (up) & \textbf{100.0\%} (dn) & 0.509 / 0.107 \\
+    \texttt{SWE-Multi} & 0.250 $[0.133, 0.367]$ & 100.0\% & \textbf{0.0\%} & \textbf{100.0\%} (up) & \textbf{96.7\%} (dn)  & 0.478 / 0.086 \\
+    \bottomrule
+  \end{tabular}
+
+  \vspace{5pt}
+  \begin{tabular}{@{}lrrrrr@{}}
+    \toprule
+    \multicolumn{6}{@{}l}{\textbf{Part B: Cell-Level Clean Calibration \& 5\% Flipped-Cell Localization (Nominal $p<0.01$)}} \\
+    \midrule
+    \textbf{Benchmark} & \textbf{Clean FPR (Bin / BB)} & \textbf{AUROC (Bin / BB)} & \textbf{Prec (Bin / BB)} & \textbf{Rec (Bin / BB)} & \textbf{F1 (Bin / BB)} \\
+    \midrule
+    \texttt{TB2}       & 3.80\% / \textbf{0.56\%} & .933 / \textbf{.938} & .505 / \textbf{.846} & .737 / .579 & .599 / \textbf{.688} \\
+    \texttt{SWE-Py}    & 4.77\% / \textbf{0.64\%} & \textbf{.908} / .903 & .421 / \textbf{.768} & .661 / .395 & .514 / \textbf{.521} \\
+    \texttt{SWE-Multi} & 5.66\% / \textbf{0.97\%} & \textbf{.938} / .929 & .410 / \textbf{.700} & .756 / .449 & .531 / \textbf{.547} \\
+    \midrule
+    \multicolumn{6}{@{}l}{\textbf{Real \texttt{SWE-Py} 15 Leaked Tasks (CLI vs.\ \texttt{swelike-py}):} AUROC .713 / \textbf{.730}; Clean FPR 3.16\% / \textbf{1.05\%}; TPR 53.3\% / 46.7\%.} \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\clearpage
+% =============================================================================
+\section{Negative Control: Passive Cross-Org Aggregation vs.\ Method Bias}
+\label{app:passive_mtmm}
+% =============================================================================
+
+Aggregating public leaderboards (\texttt{EEE} \texttt{v2b\_latest}: 632 models $\times$ 50 benchmarks, $24.5\%$ density, median 10 benchmarks/model, 0 models $\ge 40$) invites residual factor analysis to discover latent domain constructs. A Campbell--Fiske Multitrait--Multimethod check \citep{campbell1959convergent} falsifies that inference (Figure~\ref{fig:appendix}): six Artificial Analysis (\texttt{AA}) vertical suites (Finance, Legal, Economics, Healthcare, Strategy, Engineering) correlate strongly internally ($r = +0.656$), yet across the same domains \texttt{Vals} verticals correlate only at $+0.088$ internally and at $-0.055$ against \texttt{AA} verticals ($n=38$ shared models on aggregate vertical residuals: $r = +0.046, p = 0.784$). Passive observational matrices cannot separate institutional rubric effects from genuine item-level construct non-comparability.
+
+\begin{figure}[ht]
+  \centering
+  \includegraphics[width=0.56\textwidth]{figures/fig_tmlr_mtmm.pdf}
+  \caption{\textbf{Passive cross-organization MTMM negative control on clean \texttt{v2b\_latest} residuals.} \texttt{AA} verticals correlate at $+0.656$ within-organization but $-0.055$ against \texttt{Vals} verticals covering the same domains.}
+  \label{fig:appendix}
+\end{figure}
+
+\clearpage
+% =============================================================================
+\section{Detailed Diagnostics: Harness-Conditioned \texorpdfstring{$u_m$}{u\_m} CIs and Task \texorpdfstring{$1-\text{ICC}$}{1-ICC}}
+\label{app:diagnostics}
+% =============================================================================
+
+Table~\ref{tab:um_cis} provides 300$\times$ task-cluster bootstrap 95\% CIs for flagship \texttt{SWE-Py} models, and Figure~\ref{fig:rel_app} summarizes cross-language and cross-harness replication checks:
+\begin{itemize}[leftmargin=1.5em,itemsep=2pt]
+  \item \textbf{Cross-language transfer (\texttt{SWE-Multi}, Figure~\ref{fig:rel_app}B):} Across all $n=14$ models on disjoint repositories, $u_m$ estimated on Python/TypeScript correlates with Go/Rust/Java at Pearson $r = +0.705$ ($p = 0.0049$; 2,000$\times$ bootstrap 95\% CI $[+0.334, +0.930]$; leave-one-model-out range $[+0.607, +0.838]$; Spearman $r_s = +0.657$). Restricting to the 13 \texttt{swelike}-only models yields $r = +0.685$ ($p = 0.0098$). On \texttt{TB2}, cross-harness transfer is $r = +0.666$ ($p = 0.018, n=12$) between \texttt{terminus-2} and \texttt{OpenHands}, but drops to $-0.020$ (\texttt{t2}$\leftrightarrow$\texttt{mini}) and $-0.116$ (\texttt{mini}$\leftrightarrow$\texttt{OpenHands}), confirming $u_m$ is harness-conditioned.
+  \item \textbf{Task flakiness cross-harness replication (\texttt{TB2}, Figure~\ref{fig:rel_app}C):} Across non-degenerate tasks, $1-\text{ICC}$ replicates at $r = 0.377$ ($p = 0.0009$) for \texttt{t2}$\leftrightarrow$\texttt{OpenHands} vs.\ a $12\text{ vs.\ }12$ split-half ceiling of $0.383 \pm 0.114$ ($98.6\%$ of ceiling); $r = 0.333$ ($p = 0.0052$) for \texttt{t2}$\leftrightarrow$\texttt{mini} vs.\ $0.400 \pm 0.114$ ($83.1\%$); and $r = 0.188$ ($p = 0.134$) for \texttt{mini}$\leftrightarrow$\texttt{OpenHands} ($n=9$) vs.\ $0.306 \pm 0.115$.
+\end{itemize}
+
+\begin{table}[ht]
+  \centering
+  \scriptsize
+  \caption{\textbf{Per-model harness-conditioned overdispersion offset ($u_m$ in $\operatorname{logit}\rho_m = a_0 + u_m$; higher $u_m$ indicates higher overdispersion / lower within-cell trial variance) with 300$\times$ task-cluster bootstrap 95\% CIs on \texttt{SWE-Py} (\texttt{swelike-py}).}}
+  \label{tab:um_cis}
+  \begin{tabular}{@{}lrrrrr@{}}
+    \toprule
+    \textbf{Model (\texttt{swelike-py})} & \textbf{\texttt{pass@1}} & \textbf{\texttt{pass@5}} & \textbf{\texttt{pass\^{}5}} & \textbf{$\hat{u}_m$} & \textbf{Task-Boot 95\% CI} \\
+    \midrule
+    \texttt{gpt-5.6-sol}     & 55.8\% & 61.1\% & 48.4\% & \textbf{+1.46} & $[+0.95,\; +2.03]$ \\
+    \texttt{gpt-5.5}         & 69.0\% & 75.8\% & 60.0\% & +0.97          & $[+0.31,\; +1.50]$ \\
+    \texttt{claude-opus-5}   & 68.0\% & 77.9\% & 57.9\% & +0.50          & $[-0.14,\; +1.14]$ \\
+    \texttt{glm-5.2}         & 56.4\% & 76.8\% & 34.7\% & \textbf{$-$0.79} & $[-1.35,\; -0.25]$ \\
+    \texttt{minimax-m3}      & 50.7\% & 73.7\% & 25.3\% & \textbf{$-$0.98} & $[-1.58,\; -0.39]$ \\
+    \texttt{deepseek-v4-pro} & 48.0\% & 69.5\% & 27.4\% & $-$1.10        & $[-1.60,\; -0.49]$ \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\begin{figure}[ht]
+  \centering
+  \includegraphics[width=\textwidth]{figures/fig_tmlr_diagnostics.pdf}
+  \caption{\textbf{Detailed diagnostics supporting Section~\ref{sec:three_whys}.}
+  \textbf{(A)} Matched-\texttt{pass@1} divergence across all 23 \texttt{SWE-Py} models.
+  \textbf{(B)} Cross-language $u_m$ transfer on \texttt{SWE-Multi}.
+  \textbf{(C)} Cross-harness conservation of task flakiness ($1-\text{ICC}$) on \texttt{TB2} against matched-cohort split-half noise ceilings.}
+  \label{fig:rel_app}
+\end{figure}
+
+\end{document}

@@ -1,0 +1,245 @@
+{
+  "TB2_terminus2": {
+    "benchmark": "TB2_terminus2",
+    "full5": {
+      "Model_Only_BB_Prior": {
+        "bias_pa5": 0.00969,
+        "bias_pp5": 0.0083,
+        "mae_pa5": 0.03536,
+        "mae_pp5": 0.03016,
+        "brier_pa5": 0.22505,
+        "brier_pp5": 0.14105
+      },
+      "Model_Only_BB_Post": {
+        "bias_pa5": 0.0097,
+        "bias_pp5": 0.0083,
+        "mae_pa5": 0.03538,
+        "mae_pp5": 0.03016,
+        "brier_pa5": 0.07794,
+        "brier_pp5": 0.05945
+      },
+      "IRT_BB_Conjugate_Post": {
+        "bias_pa5": 0.00102,
+        "bias_pp5": 0.0002,
+        "mae_pa5": 0.0249,
+        "mae_pp5": 0.02391,
+        "brier_pa5": 0.05733,
+        "brier_pp5": 0.05021
+      }
+    },
+    "heldout3": {
+      "Model_Only_BB_Prior": {
+        "bias_pa3": 0.002,
+        "bias_pp3": 0.00145,
+        "mae_pa3": 0.03597,
+        "mae_pp3": 0.03253,
+        "brier_pa3": 0.22615,
+        "brier_pp3": 0.16426
+      },
+      "Model_Only_BB_Post": {
+        "bias_pa3": 0.002,
+        "bias_pp3": 0.00145,
+        "mae_pa3": 0.03597,
+        "mae_pp3": 0.03253,
+        "brier_pa3": 0.11641,
+        "brier_pp3": 0.09662
+      },
+      "IRT_BB_Conjugate_Post": {
+        "bias_pa3": 0.00092,
+        "bias_pp3": -0.00264,
+        "mae_pa3": 0.031,
+        "mae_pp3": 0.02674,
+        "brier_pa3": 0.09033,
+        "brier_pp3": 0.08348
+      }
+    },
+    "heldout2": {
+      "Model_Only_BB_Prior": {
+        "bias_pa2": -0.00134,
+        "bias_pp2": -0.00171,
+        "mae_pa2": 0.02852,
+        "mae_pp2": 0.0271,
+        "brier_pa2": 0.19435,
+        "brier_pp2": 0.15391
+      },
+      "Model_Only_BB_Post": {
+        "bias_pa2": -0.00134,
+        "bias_pp2": -0.00171,
+        "mae_pa2": 0.02852,
+        "mae_pp2": 0.0271,
+        "brier_pa2": 0.08618,
+        "brier_pp2": 0.0743
+      },
+      "IRT_BB_Conjugate_Post": {
+        "bias_pa2": -1e-05,
+        "bias_pp2": -0.00239,
+        "mae_pa2": 0.02588,
+        "mae_pp2": 0.02304,
+        "brier_pa2": 0.0655,
+        "brier_pp2": 0.06175
+      }
+    }
+  },
+  "SWE_Py": {
+    "benchmark": "SWE_Py",
+    "full5": {
+      "Model_Only_BB_Prior": {
+        "bias_pa5": 0.00422,
+        "bias_pp5": 0.00902,
+        "mae_pa5": 0.02813,
+        "mae_pp5": 0.02918,
+        "brier_pa5": 0.21403,
+        "brier_pp5": 0.20523
+      },
+      "Model_Only_BB_Post": {
+        "bias_pa5": 0.00422,
+        "bias_pp5": 0.00902,
+        "mae_pa5": 0.02813,
+        "mae_pp5": 0.02919,
+        "brier_pa5": 0.06732,
+        "brier_pp5": 0.07019
+      },
+      "IRT_BB_Conjugate_Post": {
+        "bias_pa5": 5e-05,
+        "bias_pp5": 0.00455,
+        "mae_pa5": 0.02752,
+        "mae_pp5": 0.02958,
+        "brier_pa5": 0.05698,
+        "brier_pp5": 0.05894
+      }
+    },
+    "heldout3": {
+      "Model_Only_BB_Prior": {
+        "bias_pa3": 0.00059,
+        "bias_pp3": 0.00312,
+        "mae_pa3": 0.03184,
+        "mae_pp3": 0.03399,
+        "brier_pa3": 0.2256,
+        "brier_pp3": 0.221
+      },
+      "Model_Only_BB_Post": {
+        "bias_pa3": 0.00059,
+        "bias_pp3": 0.00312,
+        "mae_pa3": 0.03184,
+        "mae_pp3": 0.03399,
+        "brier_pa3": 0.10167,
+        "brier_pp3": 0.10877
+      },
+      "IRT_BB_Conjugate_Post": {
+        "bias_pa3": 0.00042,
+        "bias_pp3": 6e-05,
+        "mae_pa3": 0.03022,
+        "mae_pp3": 0.03309,
+        "brier_pa3": 0.08714,
+        "brier_pp3": 0.09249
+      }
+    },
+    "heldout2": {
+      "Model_Only_BB_Prior": {
+        "bias_pa2": -0.00156,
+        "bias_pp2": 0.00013,
+        "mae_pa2": 0.02499,
+        "mae_pp2": 0.02782,
+        "brier_pa2": 0.20653,
+        "brier_pp2": 0.20153
+      },
+      "Model_Only_BB_Post": {
+        "bias_pa2": -0.00156,
+        "bias_pp2": 0.00013,
+        "mae_pa2": 0.02499,
+        "mae_pp2": 0.02782,
+        "brier_pa2": 0.07693,
+        "brier_pp2": 0.08058
+      },
+      "IRT_BB_Conjugate_Post": {
+        "bias_pa2": -0.00042,
+        "bias_pp2": -0.00067,
+        "mae_pa2": 0.02473,
+        "mae_pp2": 0.0271,
+        "brier_pa2": 0.06417,
+        "brier_pp2": 0.06636
+      }
+    }
+  },
+  "SWE_Multi": {
+    "benchmark": "SWE_Multi",
+    "full5": {
+      "Model_Only_BB_Prior": {
+        "bias_pa5": 0.01469,
+        "bias_pp5": 0.00226,
+        "mae_pa5": 0.03237,
+        "mae_pp5": 0.02812,
+        "brier_pa5": 0.20853,
+        "brier_pp5": 0.18535
+      },
+      "Model_Only_BB_Post": {
+        "bias_pa5": 0.01469,
+        "bias_pp5": 0.00226,
+        "mae_pa5": 0.03237,
+        "mae_pp5": 0.02812,
+        "brier_pa5": 0.07124,
+        "brier_pp5": 0.0683
+      },
+      "IRT_BB_Conjugate_Post": {
+        "bias_pa5": 0.00539,
+        "bias_pp5": -0.00454,
+        "mae_pa5": 0.02689,
+        "mae_pp5": 0.03001,
+        "brier_pa5": 0.05884,
+        "brier_pp5": 0.05782
+      }
+    },
+    "heldout3": {
+      "Model_Only_BB_Prior": {
+        "bias_pa3": 0.00366,
+        "bias_pp3": -0.00048,
+        "mae_pa3": 0.03221,
+        "mae_pp3": 0.03322,
+        "brier_pa3": 0.21756,
+        "brier_pp3": 0.2029
+      },
+      "Model_Only_BB_Post": {
+        "bias_pa3": 0.00366,
+        "bias_pp3": -0.00048,
+        "mae_pa3": 0.03221,
+        "mae_pp3": 0.03322,
+        "brier_pa3": 0.10827,
+        "brier_pp3": 0.10837
+      },
+      "IRT_BB_Conjugate_Post": {
+        "bias_pa3": 0.00152,
+        "bias_pp3": -0.0037,
+        "mae_pa3": 0.03286,
+        "mae_pp3": 0.03248,
+        "brier_pa3": 0.09081,
+        "brier_pp3": 0.09714
+      }
+    },
+    "heldout2": {
+      "Model_Only_BB_Prior": {
+        "bias_pa2": 0.00163,
+        "bias_pp2": -0.00113,
+        "mae_pa2": 0.02688,
+        "mae_pp2": 0.02867,
+        "brier_pa2": 0.19368,
+        "brier_pp2": 0.18455
+      },
+      "Model_Only_BB_Post": {
+        "bias_pa2": 0.00163,
+        "bias_pp2": -0.00113,
+        "mae_pa2": 0.02688,
+        "mae_pp2": 0.02867,
+        "brier_pa2": 0.08381,
+        "brier_pp2": 0.08427
+      },
+      "IRT_BB_Conjugate_Post": {
+        "bias_pa2": 0.00243,
+        "bias_pp2": -0.00104,
+        "mae_pa2": 0.02913,
+        "mae_pp2": 0.02679,
+        "brier_pa2": 0.06939,
+        "brier_pp2": 0.07454
+      }
+    }
+  }
+}
