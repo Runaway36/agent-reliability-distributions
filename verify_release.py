@@ -1,7 +1,8 @@
 # -*- coding: utf-8 -*-
 """
 verify_release.py
-One-command offline verification suite for the Paper 1 reproduction package:
+One-command offline release-consistency check for the Paper 1 repository.
+It is not a raw-data re-analysis; see DATA_PROVENANCE.md for the boundary.
   1. Verifies the standalone 4-gate audit CLI (`agent_reliability_audit.py`) on
      controlled synthetic clean logs, injected defects (duplicates, epoch-mean
      overwrite, Remark 1 disjoint-task rank deficiency, Beta-Binomial overdispersion),
@@ -325,4 +326,6 @@ if __name__ == "__main__":
     check_cli_gates()
     check_artifacts()
     check_figures()
-    print("\nALL RELEASE VERIFICATION CHECKS PASSED.")
+    print("\nALL RELEASE-CONSISTENCY CHECKS PASSED.")
+    print("Scope: synthetic CLI tests, artifact-vs-manuscript checks, figure regeneration.")
+    print("Not a raw-data re-analysis; see DATA_PROVENANCE.md.")

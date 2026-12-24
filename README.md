@@ -5,25 +5,34 @@ Haijun Song, Beijing University of Posts and Telecommunications
 
 [**Paper (PDF)**](paper/paper1_tmlr.pdf) · [**Audit and estimation CLI**](agent_reliability_audit.py) · [**Verify the release**](verify_release.py)
 
-Reproduction package, standalone audit CLI, JSON artifacts, figures, and LaTeX source. The manuscript is typeset with the official TMLR style file's `preprint` option.
+**Preprint and verification package.** This repository contains the manuscript, a standalone six-gate audit and distribution-estimation CLI, the bundled JSON artifacts, figure generators, and archival copies of the full-archive experiment scripts. It is **not** an end-to-end reproduction of every table; see [What the verification covers](#what-the-verification-covers). The manuscript is typeset with the official TMLR style file's `preprint` option.
 
 ![Visual Overview](figures/fig_tmlr_overview.png)
 
-## Quick Start (100% Offline Verification)
+## Quick Start: Offline Verification
 
-Install minimal Python dependencies and run the end-to-end verification suite:
+Install minimal Python dependencies and run the offline verification suite:
 
 ```bash
 pip install -r requirements.txt
 python verify_release.py
 ```
 
-`verify_release.py` automatically:
-1. Runs the standalone audit and distribution-estimation CLI (`agent_reliability_audit.py`) on clean synthetic multi-trial logs, controlled fault injections (physical duplicate rows, epoch-mean overwrite, Remark 1 disjoint-task rank deficiency), and near-miss negative controls (exact $\rho = 0$ Binomial).
-2. Validates all 14 bundled JSON experiment artifacts in `artifacts/` against key manuscript metrics.
-3. Regenerates the primary TMLR figures (`fig_tmlr_overview`, `fig_tmlr_adaptive`, `fig_tmlr_hero`, `fig_tmlr_invariants`, `fig_tmlr_m24_m25`) from `artifacts/` into `figures/`.
+## What the verification covers
 
-The verification suite exercises only the portable path: the standalone CLI, the JSON artifacts, and `scripts/make_tmlr_*.py`. The `scripts/m20`–`m30` files are archival snapshots of full-archive experiments. Those experiments used the author's complete local research tree and raw trajectory archives; that tree and its experiment-only helper modules are not redistributed here. The archival scripts are included for transparency and are not required by the verification suite.
+`verify_release.py` is a **release-consistency check**, not an end-to-end re-analysis. It:
+
+1. Tests the standalone audit and distribution-estimation CLI (`agent_reliability_audit.py`) on clean synthetic multi-trial logs, controlled fault injections (physical duplicate rows, epoch-mean overwrite, Remark 1 disjoint-task rank deficiency), and near-miss negative controls (exact $\rho = 0$ Binomial).
+2. Compares fields in the 14 bundled JSON artifacts in `artifacts/` against headline numbers asserted in the manuscript.
+3. Regenerates selected TMLR figures (`fig_tmlr_overview`, `fig_tmlr_adaptive`, `fig_tmlr_hero`, `fig_tmlr_invariants`, `fig_tmlr_m24_m25`) from `artifacts/` into `figures/`.
+
+It **does not** download or read the raw trajectory archives, re-run the `m20`–`m30` full-archive experiments, or independently derive the paper's effect sizes from raw trials. Those scripts are archival snapshots: they need the author's full research tree, experiment-only helper modules, and raw trajectory archives, which are not redistributed here. They are included for transparency and do not run from this repository alone. See [DATA_PROVENANCE.md](DATA_PROVENANCE.md) for the exact boundary and the snapshot inventory.
+
+The one raw-data check shipped here covers a single cleaning result. `data/tb2_identity_projection.csv.gz` is a 13-column projection of all 52,104 TB2 rows (the free-text `steps` column is omitted). To recompute the 4,952 duplicated `trial_name` rows and the 47,152 unique names from those rows:
+
+```bash
+python reproduce_tb2_headline.py
+```
 
 ## Running the Standalone 6-Gate Audit & Distribution Estimation CLI
 
@@ -70,7 +79,12 @@ Sample Minimal Distribution Leaderboard Card output (real `SWE-Py` `n=2 -> 5` sl
 .
 ├── agent_reliability_audit.py    # Standalone six-gate audit & distribution-estimation CLI
 ├── verify_release.py           # Offline CLI + artifact + figure verification script
+├── reproduce_tb2_headline.py   # Recompute the TB2 duplicate count from the shipped projection
 ├── requirements.txt            # Python dependencies
+├── DATA_PROVENANCE.md          # Verification boundary and snapshot provenance
+├── data/
+│   ├── tb2_identity_projection.csv.gz  # 52,104 TB2 rows minus the free-text steps column
+│   └── provenance_manifest.json        # Snapshot inventory and per-file SHA-256
 ├── artifacts/                  # Compact JSON outputs for all manuscript tables & figures (14 files)
 │   ├── m14b_betabinomial_stability_results.json
 │   ├── m16b_v2b_latest_snapshot_audit.json
@@ -108,6 +122,8 @@ Raw trajectory archives are redistributed directly by their upstream maintainers
 - **SWE-Verified 500**: `github.com/SWE-bench/experiments`
 - **Every Eval Ever**: `evaleval/EEE_datastore`
 - **Pinned infrastructure checkouts**: `evaleval/every_eval_ever@8ac62fb`, `meridianlabs-ai/inspect_scout@4ca60fb2`
+
+The snapshot paths, captured dates, upstream revisions where recorded, file counts, sizes, and SHA-256 values are listed in [DATA_PROVENANCE.md](DATA_PROVENANCE.md) and its machine-readable companion [data/provenance_manifest.json](data/provenance_manifest.json).
 
 ## Recompiling the Paper
 
